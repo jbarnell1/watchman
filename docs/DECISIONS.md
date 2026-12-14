@@ -78,7 +78,15 @@ already judged. The aim is at least 30% less processor time for the same protect
 - The phone's metrics now carry its own processor time (`cpu_ms`, `cpu_on_battery_ms`), so the
   next change is measured in what it costs.
 
-MEASURED_HERE
+Measured on the emulator over the same 8-minute session, on battery, two runs each, as Watchman's own
+processor time: 127 s now against 203 s for the previous release with the web picture fix of ADR-065
+added to it, 38% less. Scrolling a list fell from 46 to 19 s, a screen with a ticking clock from 51 to
+24 s, a still screen from 3.3 to 1.5 s, a web page full of pictures from 76 to 58 s; video and reading
+changed little. Single parts vary by several seconds between runs.
+The previous release as it was released, which did not judge web pictures one by one, took 105 to
+145 s. Without the web gallery the new version is about 38% cheaper than it; with the gallery the two
+cost about the same, and the difference buys the pictures it used to miss. What this does to a real
+phone's battery is not measured yet: compare `cpu_ms` and classifier runs a day after the update.
 Rejected: longer intervals for everything (a fixed delay for every picture to save work on the ones that
 never change), and a smaller input size for small crops (untested; it would first have to run beside
 the current one on a phone and agree with it).
