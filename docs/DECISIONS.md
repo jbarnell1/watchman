@@ -53,6 +53,10 @@ screen, its thumbnail in the app switcher, the half second while it opens or clo
   therefore held, unread, for 1.2 s and thrown away when an excluded app or the switcher appeared
   around them. The next look is 2 s later, so switching back and forth delays a look and does not
   end them.
+- A per-picture pass that Android refuses a window capture tries the window again after 0.4 s. It used
+  to take the whole display instead, which is now held: by the time it was read, the blurs on it were no
+  longer the ones on screen, and a still picture could be taken for a changing one and left for 10 s.
+  With the retry the next look came 0.5 s after a refusal, against up to 10.6 s.
 
 The app now also declares that it looks up launchers. Without that, Android answered "Settings" when
 asked for the home app, so the app switcher was never recognised.
