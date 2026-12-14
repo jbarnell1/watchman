@@ -22,18 +22,23 @@ class AppState private constructor(context: Context) {
         }
     }
 
+    private val keptPairing = Kept(prefs, "pairing", Pairing::class.java)
+    private val keptPolicy = Kept(prefs, "policy", Policy::class.java)
+    private val keptClassifier = Kept(prefs, "classifier", ModelEntry::class.java)
+    private val keptDetector = Kept(prefs, "detector", ModelEntry::class.java)
+
     val queue = EventQueue(prefs)
     val pending = PendingImages(File(context.filesDir, "pending"))
     var onChanged: (() -> Unit)? = null
 
     /** Pairing again with a new code replaces the token and clears [rejected]. */
     var pairing: Pairing?
-        get() = prefs.get("pairing")?.let { gson.fromJson(it, Pairing::class.java) }
-        set(v) { prefs.put("pairing", v?.let { gson.toJson(it) }); prefs.put("rejected", null); onChanged?.invoke() }
+        get() = keptPairing.get()
+        set(v) { keptPairing.set(v); prefs.put("rejected", null); onChanged?.invoke() }
 
     var policy: Policy?
-        get() = prefs.get("policy")?.let { gson.fromJson(it, Policy::class.java) }
-        set(v) { prefs.put("policy", v?.let { gson.toJson(it) }); onChanged?.invoke() }
+        get() = keptPolicy.get()
+        set(v) { keptPolicy.set(v); onChanged?.invoke() }
 
     /** The policy protection runs on: the last one fetched, or the built-in defaults, never none. */
     val effectivePolicy: Policy get() = policy ?: Policy.DEFAULTS
@@ -62,19 +67,13 @@ class AppState private constructor(context: Context) {
         set(v) { prefs.put("clean_stop", if (v) "1" else null) }
 
     var classifier: ModelEntry?
-        get() = prefs.get("classifier")?.let { gson.fromJson(it, ModelEntry::class.java) }
-        set(v) { prefs.put("classifier", v?.let { gson.toJson(it) }) }
+        get() = keptClassifier.get()
+        set(v) { keptClassifier.set(v) }
 
     var detector: ModelEntry?
-        get() = prefs.get("detector")?.let { gson.fromJson(it, ModelEntry::class.java) }
-        set(v) { prefs.put("detector", v?.let { gson.toJson(it) }) }
+        get() = keptDetector.get()
+        set(v) { keptDetector.set(v) }
 
-    /** The sorter model (ADR-034); null when the household server does not offer one. */
-    var gate: ModelEntry?
-        get() = prefs.get("gate")?.let { gson.fromJson(it, ModelEntry::class.java) }
-        set(v) { prefs.put("gate", v?.let { gson.toJson(it) }) }
-
-    fun gateFile(context: Context): File? = gate?.let { File(WatchmanService.modelsDir(context), it.file) }
     fun classifierFile(context: Context): File = File(WatchmanService.modelsDir(context), classifier?.file ?: "none")
     fun detectorFile(context: Context): File? = detector?.let { File(WatchmanService.modelsDir(context), it.file) }
 

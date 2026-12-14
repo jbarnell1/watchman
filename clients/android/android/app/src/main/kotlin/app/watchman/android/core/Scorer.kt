@@ -14,10 +14,6 @@ interface Scorer {
     /** Explicit-part boxes from the detector, in crop pixels; empty when no detector is loaded. */
     fun detect(crop: Bitmap): List<Box>
     val detectorOutput: ModelOutput?
-    /** True when a sorter model is loaded (ADR-034). */
-    val hasGate: Boolean get() = false
-    /** The sorter's suspicion for a crop. It only orders the work; it never clears a picture. */
-    fun gate(crop: Bitmap): Double = 0.0
 }
 
 class FakeScorer(var classifierScore: Double = 0.0, var boxes: List<Box> = emptyList()) : Scorer {
@@ -35,16 +31,12 @@ class FakeScorer(var classifierScore: Double = 0.0, var boxes: List<Box> = empty
  * Models come verified from the household server.
  */
 class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: ModelEntry?, detectorPath: String?,
-                 gate: ModelEntry? = null, gatePath: String? = null, private val metrics: Metrics? = null) : Scorer, AutoCloseable {
+                 private val metrics: Metrics? = null) : Scorer, AutoCloseable {
     private val env = OrtEnvironment.getEnvironment()
     private val classifierEntry = classifier
     private val detectorEntry = detector
-    private val gateEntry = gate
     private val classifierSession: OrtSession
     private val detectorSession: OrtSession?
-    private var gateSession: OrtSession?
-    /** Each model's time on a plain picture with its chosen backend. */
-    private val warmMs = HashMap<String, Double>()
     /** The backend each model ended up on, with its time on a plain picture. */
     val provider: String
 
@@ -53,16 +45,6 @@ class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: Model
         val chosen = ArrayList<String>()
         classifierSession = fastest("classify", classifierPath, chosen) { softmaxRun(it, classifier, plain) }
         detectorSession = if (detector != null && detectorPath != null) fastest("detect", detectorPath, chosen) { detectRun(it, detector, plain) } else null
-        gateSession = if (gate != null && gatePath != null) fastest("gate", gatePath, chosen) { softmaxRun(it, gate, plain) } else null
-        // Sorting costs one sorter run for every new picture before the first classifier run, so it
-        // only pays when the sorter is several times cheaper. On the test phone it was about half
-        // the classifier's time, and sorting made the first cover later on average (ADR-034).
-        if (gateSession != null && warmMs["gate"]!! * GATE_WORTH > warmMs["classify"]!!) {
-            gateSession?.close()
-            gateSession = null
-            chosen.add("sorter off: not ${GATE_WORTH}x cheaper than the classifier")
-            metrics?.count("gate_off")
-        }
         provider = chosen.joinToString(", ")
         plain.recycle()
     }
@@ -119,7 +101,6 @@ class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: Model
         val best = tried.filter { it.ms <= quickest * SLOWER_OK }.minBy { it.cpuMs }
         tried.filter { it !== best }.forEach { it.session.close() }
         chosen.add("$name ${best.label} ${"%.0f".format(best.ms)} ms, cpu ${"%.0f".format(best.cpuMs)} ms")
-        warmMs[name] = best.ms
         return best.session
     }
 
@@ -146,14 +127,8 @@ class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: Model
     }
 
     override val detectorOutput: ModelOutput? get() = detectorEntry?.output
-    override val hasGate: Boolean get() = gateSession != null
 
     override fun classify(crop: Bitmap): Double = softmaxRun(classifierSession, classifierEntry, crop)
-
-    override fun gate(crop: Bitmap): Double {
-        val session = gateSession ?: return 0.0
-        return softmaxRun(session, gateEntry!!, crop)
-    }
 
     override fun detect(crop: Bitmap): List<Box> {
         val session = detectorSession ?: return emptyList()
@@ -196,7 +171,6 @@ class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: Model
     override fun close() {
         classifierSession.close()
         detectorSession?.close()
-        gateSession?.close()
     }
 
     companion object {
@@ -204,7 +178,5 @@ class OnnxScorer(classifier: ModelEntry, classifierPath: String, detector: Model
         const val WARM_RUNS = 5
         /** How much slower than the quickest backend a cheaper one may be and still be chosen. */
         const val SLOWER_OK = 1.5
-        /** The sorter is used only when it is at least this many times cheaper than the classifier. */
-        const val GATE_WORTH = 4
     }
 }

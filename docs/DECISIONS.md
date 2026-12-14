@@ -8,6 +8,89 @@ Newest first. Each ADR states the choice, why, and what was rejected.
 
 ## Decisions
 
+### ADR-065 - Web pictures on Android are judged one by one
+**2026-12-14.** Chromium reports a picture on a web page as the class `android.widget.Image`, with
+its alt text as the text. The rule for what counts as a picture (ADR-002, ADR-030) knew `ImageView`,
+`ImageButton` and leaves with a description and no text, so in Chrome no web picture was judged at
+its own size; only the whole-screen look saw it, small, every 5 to 10 seconds. Found while timing the
+battery work with a harmless pattern from the known-bad list: the release before this one never
+covered it in Chrome. `Image` now counts as a picture. Other Chromium browsers and pages inside
+apps should report the same class; only Chrome was checked.
+It costs some of what ADR-063 saves, only while web pages with pictures are on screen.
+
+### ADR-064 - An app that is not watched is never captured
+**2026-12-14.** A family's own photo library holds pictures nobody should capture, judge, cover,
+send or store, such as a baby in the bath. "Not watched" (ADR-030) is the household's list: the
+server accepts a change (a partner code when locks are on), the phone stores the list and
+enforces it itself, also offline. While an excluded app was in front the phone took no screenshot.
+But when one was only on screen beside or behind another app, it did: its half of a split
+screen, its thumbnail in the app switcher, the half second while it opens or closes. Now on Android:
+- While an excluded app's window is on screen, the whole screen is not captured. Each other app's
+  window is captured alone (Android 14 and later), so the app beside it is still watched, also
+  when the excluded app is the active one. Before Android 14 a window cannot be captured alone:
+  there the excluded app is painted out of the picture before it is read.
+- The app switcher is not captured at all once any app is excluded, because a thumbnail does not
+  reliably say whose it is and every watched app was judged while it was open. Nor is a home screen
+  page showing an excluded app's widget.
+- A screenshot can already be on its way when an app opens. Whole-screen and launcher pictures are
+  therefore held, unread, for 1.2 s and thrown away when an excluded app or the switcher appeared
+  around them. The next look is 2 s later, so switching back and forth delays a look and does not
+  end them.
+
+The app now also declares that it looks up launchers. Without that, Android answered "Settings" when
+asked for the home app, so the app switcher was never recognised.
+Checked on the emulator by recording every frame Android handed over, with made-up pictures in
+Google Photos: none while it was in front, only the other app's half in split screen, and none of
+the frames judged during fast switching showed it. Widgets and picture-in-picture use the same
+rule and were not tried.
+
+Excluding an app does not exclude its pictures elsewhere: one sent in a chat, posted, or shown by
+Android's photo picker is judged like any other. Adding an app still needs a partner code with
+locks on and is still named in the digest.
+Rejected: painting excluded apps out of every picture (they would still be captured), and asking the
+models who is in a picture (it must be looked at to answer, and an estimate of age is not something
+to rely on).
+
+### ADR-063 - The phone stops doing the same work twice
+**2026-12-14.** Three weeks of the test phone's own counters (200 hours of screen time) said where
+its battery goes: about 17,000 classifier runs a day at 210 ms each, three quarters of the pictures
+it fingerprints are flat (icons, letters, empty places), and passes that judged a screenshot they had
+already judged. The aim is at least 30% less processor time for the same protection. On Android:
+- A crop with no picture in it needs no model: one that is blank, or a two-colour glyph. The rule is
+  strict (hard contrast, at least 85% of pixels exactly one of two colours, almost none off the line
+  between them); anything smoother is judged. A flat crop that matches the 16 by 16 colour thumbnail
+  of one already judged safe is safe too. Only safe answers are shared this way.
+- App events no longer read the screen's tree. They say "something changed", and one read per pass
+  finds the pictures. Changes that are only text or state are ignored.
+- A pass never judges the previous screenshot again. It waits for a new one, at most one a second.
+  This also closes a miss: the old screenshot could not show the change that asked for the pass.
+- On battery, while passes keep finding the same pictures, the gap grows from one second to two.
+  A picture at a new place, another app, a risky app or the charger brings back one second. The
+  cost: a picture swapped in place on a quiet screen in an app that is not risky was covered after
+  1.5 s on average and 3.9 s at worst on the emulator, against about 1 s before.
+- On battery, a still screen is looked at after two, then three intervals instead of every interval,
+  and at once when something changes. A video over half the screen is judged on its own every
+  interval; the whole screen around it every third.
+- The sorter model (ADR-034) is gone from the phone: with fewer crops to order it cost more than it
+  saved. The manifest keeps it for older versions.
+- The policy is asked for every two minutes on battery and whenever the screen turns on, instead of
+  every 30 s.
+- The phone's metrics now carry its own processor time (`cpu_ms`, `cpu_on_battery_ms`), so the
+  next change is measured in what it costs.
+
+Measured on the emulator over the same 8-minute session, on battery, two runs each, as Watchman's own
+processor time: 127 s now against 203 s for the previous release with the web picture fix of ADR-065
+added to it, 38% less. Scrolling a list fell from 46 to 19 s, a screen with a ticking clock from 51 to
+24 s, a still screen from 3.3 to 1.5 s, a web page full of pictures from 76 to 58 s; video and reading
+changed little. Single parts vary by several seconds between runs.
+The previous release as it was released, which did not judge web pictures one by one, took 105 to
+145 s. Without the web gallery the new version is about 38% cheaper than it; with the gallery the two
+cost about the same, and the difference buys the pictures it used to miss. What this does to a real
+phone's battery is not measured yet: compare `cpu_ms` and classifier runs a day after the update.
+Rejected: longer intervals for everything (a fixed delay for every picture to save work on the ones that
+never change), and a smaller input size for small crops (untested; it would first have to run beside
+the current one on a phone and agree with it).
+
 ### ADR-062 - Each person chooses: alerts right away or in the weekly digest
 **2026-11-24.** Every partner received an email at once for each confirmed explicit image and each
 time protection turned off, plus the weekly digest. Some partners would rather read one calm email

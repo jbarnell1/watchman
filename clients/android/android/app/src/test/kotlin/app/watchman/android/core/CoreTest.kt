@@ -156,8 +156,7 @@ class CoreTest {
     }
 
     @Test
-    fun sorterOrderAndSummedPositives() {
-        assertEquals(listOf(2, 0, 3, 1), Pipeline.order(listOf(0.4, 0.1, 0.9, 0.4)))
+    fun summedPositives() {
         val out = ModelOutput("output", "softmax", listOf("drawings", "hentai", "neutral", "porn", "sexy"), "porn", null,
             listOf("hentai", "porn", "sexy"))
         val p = floatArrayOf(0.1f, 0.2f, 0.4f, 0.2f, 0.1f).map { Math.log(it.toDouble()).toFloat() }.toFloatArray()

@@ -107,7 +107,7 @@
     <label for="risky_apps">Risky apps (strict mode applies)</label><textarea id="risky_apps" name="risky_apps" rows="4">{{ settings.risky_apps|join('\n') }}</textarea>
     <label for="blocked_apps">Blocked apps</label><textarea id="blocked_apps" name="blocked_apps" rows="6">{{ settings.blocked_apps|join('\n') }}</textarea>
     <label for="exempt_apps">Not watched</label><textarea id="exempt_apps" name="exempt_apps" rows="3" placeholder="com.google.android.apps.photos">{{ settings.exempt_apps|join('\n') }}</textarea>
-    <p class="t2">Nothing is judged, covered or reported while one of these is in front. Partners see this list in the digest; with locks on, adding to it needs a partner code. Android only for now.</p>
+    <p class="t2">The phone never captures these apps, for example a family photo library (com.google.android.apps.photos). The same picture shown by another app is still judged. Partners see this list in the digest; with locks on, adding to it needs a partner code. Android only for now.</p>
     <label for="watch_default">Other apps are watched</label>
     <select id="watch_default" name="watch_default">
       <option value="realtime" {% if settings.watch_default == 'realtime' %}selected{% endif %}>In real time: every picture judged and blurred as it appears</option>

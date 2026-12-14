@@ -80,6 +80,16 @@
     </application>
 
     <queries>
+        <!-- Without these Android hides other apps from this one: the launcher looked like Settings, so
+             the app switcher was never recognised, and apps had no names (ADR-064). -->
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.HOME" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
         <intent>
             <action android:name="android.intent.action.PROCESS_TEXT" />
             <data android:mimeType="text/plain" />

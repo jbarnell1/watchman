@@ -48,7 +48,9 @@ there last; a hash within 2 bits is unchanged and the last answer stands. On top
   half changed at once (video, game, fast scroll) it runs the whole-frame pass only. A still desktop
   runs nothing. On battery the interval doubles.
 - Android: frames are pulled when there is a reason, never copied as they arrive; region passes are
-  coalesced; the capture surface is detached while the screen is off; a power budget stretches the
+  coalesced and never judge the same screenshot twice; blank places and two-colour glyphs skip the
+  models; on battery, quiet screens are looked at less often until something changes (ADR-063);
+  nothing is captured while the screen is off; a power budget stretches the
   interval and drops the on-device detector as the battery falls, with the ask band sending the
   doubt to the server instead.
 - Server: the judge endpoint caches verdicts by hash.

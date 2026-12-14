@@ -49,6 +49,7 @@ class Lru<K, V>(private val limit: Int) {
     @Synchronized operator fun get(key: K): V? = map[key]
     @Synchronized operator fun set(key: K, value: V) { map[key] = value }
     @Synchronized fun nearby(predicate: (K) -> Boolean): V? = map.entries.firstOrNull { predicate(it.key) }?.value
+    @Synchronized fun removeAll(predicate: (K) -> Boolean) { map.keys.removeAll { predicate(it) } }
     val size: Int get() = map.size
 }
 
@@ -58,5 +59,16 @@ class DecisionCache {
     /** Near matches only for reliable hashes: a flat crop must not inherit another's verdict (ADR-035). */
     fun lookup(hash: String, reliable: Boolean = true): Judged? =
         byHash[hash] ?: if (reliable) byHash.nearby { DHash.matches(it, hash) } else null
-    fun remember(j: Judged) { byHash[j.hash] = j }
+
+    private val byThumb = Lru<Thumb, Judged>(500)
+
+    /** A safe verdict on the same flat picture drawn a pixel over or with another edge (ADR-063). */
+    fun lookalike(thumb: Thumb): Judged? = byThumb.nearby { it.matches(thumb) }
+
+    /** [thumb] is given for flat crops. Only safe verdicts are shared that way; any other ends the sharing. */
+    fun remember(j: Judged, thumb: Thumb? = null) {
+        byHash[j.hash] = j
+        if (thumb == null) return
+        if (j.decision == Decision.SAFE) byThumb[thumb] = j else byThumb.removeAll { it.matches(thumb) }
+    }
 }

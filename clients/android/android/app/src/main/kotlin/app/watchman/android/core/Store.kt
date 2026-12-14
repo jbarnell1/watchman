@@ -14,6 +14,26 @@ class MemoryKeyValue : KeyValue {
     override fun put(key: String, value: String?) { if (value == null) map.remove(key) else map[key] = value }
 }
 
+/**
+ * A stored object held in memory after the first read. The policy is asked for on every accessibility
+ * event, and each read used to decrypt it and parse its JSON again (ADR-063).
+ */
+class Kept<T : Any>(private val store: KeyValue, private val key: String, private val type: Class<T>) {
+    private var loaded = false
+    private var value: T? = null
+
+    @Synchronized fun get(): T? {
+        if (!loaded) { value = store.get(key)?.let { gson.fromJson(it, type) }; loaded = true }
+        return value
+    }
+
+    @Synchronized fun set(v: T?) {
+        store.put(key, v?.let { gson.toJson(it) })
+        value = v
+        loaded = true
+    }
+}
+
 /** Events wait here until the server takes them. At most 200 per post, 5000 kept. */
 class EventQueue(private val store: KeyValue) {
     companion object {

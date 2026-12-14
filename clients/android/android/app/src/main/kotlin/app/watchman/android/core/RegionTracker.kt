@@ -41,16 +41,18 @@ class RegionTracker(private val now: () -> Long = System::currentTimeMillis) {
         return Plan(judge, held, inside)
     }
 
-    /** A judged track's fingerprint, to tell live pictures from still ones. */
-    fun judged(key: String, hash: String) {
-        val track = tracks[key] ?: return
+    /** A judged track's fingerprint, to tell live pictures from still ones. True when it is new or has changed. */
+    fun judged(key: String, hash: String): Boolean {
+        val track = tracks[key] ?: return true
         val previous = track.lastHash
+        val changed = previous == null || !DHash.matches(previous, hash)
         if (previous != null) {
-            track.changes.addLast(!DHash.matches(previous, hash))
+            track.changes.addLast(changed)
             while (track.changes.size > WINDOW) track.changes.removeFirst()
         }
         track.lastHash = hash
         track.judgedAt = now()
+        return changed
     }
 
     /** Judged at least once and still on screen: not new. */
@@ -63,6 +65,9 @@ class RegionTracker(private val now: () -> Long = System::currentTimeMillis) {
     }
 
     fun isLive(key: String): Boolean = tracks[key]?.let { isLive(it) } ?: false
+
+    /** Does anything here change without the app saying so: a video, or a picture that keeps changing? */
+    fun moving(regions: List<Region>): Boolean = regions.any { it.video || isLive(it.key) }
 
     private fun isLive(track: Track): Boolean = track.changes.count { it } >= LIVE_CHANGES
 

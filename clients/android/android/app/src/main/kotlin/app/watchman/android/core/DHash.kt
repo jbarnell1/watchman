@@ -30,56 +30,44 @@ object DHash {
     }
 
     fun computeWithDetail(argb: IntArray, width: Int, height: Int): Hashed {
-        val small = areaAverage(gray(argb), width, height)
+        val small = cells(argb, width, height)
         return Hashed(fromCells(small), decisive(small))
     }
 
-    private fun gray(argb: IntArray): DoubleArray = DoubleArray(argb.size) { i ->
-        val p = argb[i]
-        0.299 * ((p shr 16) and 0xFF) + 0.587 * ((p shr 8) and 0xFF) + 0.114 * (p and 0xFF)
-    }
-
     /** argb is width*height packed ARGB ints as Bitmap.getPixels gives them. */
-    fun compute(argb: IntArray, width: Int, height: Int): String {
-        val gray = DoubleArray(width * height)
-        for (i in gray.indices) {
-            val p = argb[i]
-            val r = (p shr 16) and 0xFF
-            val g = (p shr 8) and 0xFF
-            val b = p and 0xFF
-            gray[i] = 0.299 * r + 0.587 * g + 0.114 * b
-        }
-        return fromCells(areaAverage(gray, width, height))
-    }
+    fun compute(argb: IntArray, width: Int, height: Int): String = fromCells(cells(argb, width, height))
 
-    fun areaAverage(gray: DoubleArray, inW: Int, inH: Int): DoubleArray {
+    /** Grey level in thousandths, so a row of whole pixels adds up in integers. */
+    private fun gray(p: Int): Int = 299 * ((p shr 16) and 0xFF) + 587 * ((p shr 8) and 0xFF) + 114 * (p and 0xFF)
+
+    /** The picture area-averaged to [W] by [H] grey levels; a pixel on a cell's edge counts by its share. */
+    private fun cells(argb: IntArray, inW: Int, inH: Int): DoubleArray {
         val out = DoubleArray(W * H)
+        val rows = DoubleArray(W)
         for (oy in 0 until H) {
             val y0 = oy * inH.toDouble() / H
             val y1 = (oy + 1) * inH.toDouble() / H
-            for (ox in 0 until W) {
-                val x0 = ox * inW.toDouble() / W
-                val x1 = (ox + 1) * inW.toDouble() / W
-                var total = 0.0
-                var area = 0.0
-                var y = Math.floor(y0).toInt()
-                while (y < minOf(inH, Math.ceil(y1).toInt())) {
-                    val cy = minOf(y + 1.0, y1) - maxOf(y.toDouble(), y0)
-                    if (cy > 0) {
-                        var x = Math.floor(x0).toInt()
-                        while (x < minOf(inW, Math.ceil(x1).toInt())) {
-                            val cx = minOf(x + 1.0, x1) - maxOf(x.toDouble(), x0)
-                            if (cx > 0) {
-                                total += gray[y * inW + x] * cx * cy
-                                area += cx * cy
-                            }
-                            x++
-                        }
-                    }
-                    y++
+            rows.fill(0.0)
+            var y = Math.floor(y0).toInt()
+            val yEnd = minOf(inH, Math.ceil(y1).toInt())
+            while (y < yEnd) {
+                val cy = minOf(y + 1.0, y1) - maxOf(y.toDouble(), y0)
+                if (cy > 0) for (ox in 0 until W) {
+                    val x0 = ox * inW.toDouble() / W
+                    val x1 = (ox + 1) * inW.toDouble() / W
+                    val first = Math.floor(x0).toInt()
+                    val last = minOf(inW, Math.ceil(x1).toInt()) - 1
+                    val base = y * inW
+                    var whole = 0L
+                    for (x in first + 1 until last) whole += gray(argb[base + x])
+                    var sum = whole + gray(argb[base + first]) * (minOf(first + 1.0, x1) - x0)
+                    if (last > first) sum += gray(argb[base + last]) * (x1 - last)
+                    rows[ox] += sum * cy
                 }
-                out[oy * W + ox] = total / area
+                y++
             }
+            val area = (inW.toDouble() / W) * (y1 - y0) * 1000
+            for (ox in 0 until W) out[oy * W + ox] = rows[ox] / area
         }
         return out
     }
