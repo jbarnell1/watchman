@@ -74,6 +74,8 @@ class ScreenWatcher(private val service: WatchAccessibilityService) {
         const val LOADING_MIN_SIDE = 100
         /** An app not watched may be sliding over the screen this long before or after Android says so. */
         const val PRIVATE_BEFORE_MS = 2_000L
+        /** Android refuses two screenshots of one window within a third of a second. */
+        const val WINDOW_RETRY_MS = 400L
         const val PRIVATE_AFTER_MS = 1_200L
         const val POWER_AGE_MS = 10_000L
         const val SWITCHER_MS = 15 * 60 * 1000L
@@ -327,11 +329,11 @@ class ScreenWatcher(private val service: WatchAccessibilityService) {
             takeDisplay { b -> then(b?.let { Shot(it, 0, 0, window = false) }) }
             return
         }
-        takeWindow(win, then)
+        takeWindow(win, then = then)
     }
 
     @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
-    private fun takeWindow(win: AccessibilityWindowInfo, then: (Shot?) -> Unit) {
+    private fun takeWindow(win: AccessibilityWindowInfo, again: Boolean = true, then: (Shot?) -> Unit) {
         val bounds = Rect().also { win.getBoundsInScreen(it) }
         val have = latestWindow
         if (have != null && latestWindowId == win.id && have.dx == bounds.left && have.dy == bounds.top && System.currentTimeMillis() - latestWindowAt < MIN_FRAME_AGE_MS) {
@@ -367,7 +369,12 @@ class ScreenWatcher(private val service: WatchAccessibilityService) {
             override fun onFailure(errorCode: Int) {
                 when (errorCode) {
                     AccessibilityService.ERROR_TAKE_SCREENSHOT_SECURE_WINDOW -> { secureWindow(); then(null) }
-                    else -> {
+                    // A display shot would be held before it is read (see [hold]), and by then our own
+                    // patches in it are not the ones on screen: a blur was taken for the picture under it.
+                    else -> if (again && service.hasExempt()) {
+                        metrics.count("window_screenshot_retries")
+                        handler.postDelayed({ if (stopped) then(null) else takeWindow(win, again = false, then) }, WINDOW_RETRY_MS)
+                    } else {
                         metrics.count("window_screenshot_fallbacks")
                         takeDisplay { b -> then(b?.let { Shot(it, 0, 0, window = false) }) }
                     }
