@@ -58,14 +58,14 @@ object Yolo {
     fun tensor(argb: IntArray, size: Int, input: ModelInput): FloatArray {
         val n = size * size
         val out = FloatArray(3 * n)
-        for (i in 0 until n) {
-            val p = argb[i]
-            val rgb = intArrayOf((p shr 16) and 0xFF, (p shr 8) and 0xFF, p and 0xFF)
-            val order = if (input.color == "BGR") intArrayOf(2, 1, 0) else intArrayOf(0, 1, 2)
-            for (c in 0 until 3) {
-                val v = ((rgb[order[c]] / input.scale - input.mean[c]) / input.std[c]).toFloat()
-                if (input.layout == "NCHW" || input.layout == "CHW") out[c * n + i] = v else out[i * 3 + c] = v
-            }
+        // One table per channel: this runs 147,000 times for every classifier run.
+        val table = Array(3) { c -> FloatArray(256) { v -> ((v / input.scale - input.mean[c]) / input.std[c]).toFloat() } }
+        val planes = input.layout == "NCHW" || input.layout == "CHW"
+        for (c in 0 until 3) {
+            val shift = if (input.color == "BGR") 8 * c else 16 - 8 * c
+            val t = table[c]
+            if (planes) { val at = c * n; for (i in 0 until n) out[at + i] = t[(argb[i] shr shift) and 0xFF] }
+            else for (i in 0 until n) out[i * 3 + c] = t[(argb[i] shr shift) and 0xFF]
         }
         return out
     }

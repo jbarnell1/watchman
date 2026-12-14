@@ -209,6 +209,9 @@ class OverlayManager(private val context: Context) {
         main.post { if (patches.isEmpty()) hide() else show() }
     }
 
+    /** Is anything covered right now? */
+    fun covering(): Boolean = synchronized(patches) { patches.isNotEmpty() }
+
     /** Lift the patch over one region: the server said the picture is safe. */
     fun uncover(region: Rect) {
         synchronized(patches) { patches.removeAll { it.region == region } }

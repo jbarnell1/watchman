@@ -11,9 +11,9 @@ data class Finding(val region: Rect, val decision: Decision, val score: Double, 
  * Judge each image region of a frame at its own size (ADR-002): hash, look in the cache and the
  * known-bad list, score small crops with the classifier and larger ones with the detector too.
  *
- * Cache hits and known-bad pictures are settled first. When a sorter model is loaded the pictures
- * left are classified in the order of its suspicion, most suspicious first (ADR-034); every one is
- * still classified, so the sorter changes how soon a cover appears, never whether it does.
+ * Known-bad pictures and cache hits are settled first. A crop with no picture in it (blank, or a
+ * two-colour glyph) and a flat crop that looks the same as one already judged safe need no model
+ * either (ADR-063). Everything left is classified, largest first as the app reported it.
  * [onFinding] hears each finding the moment it is decided, so the overlay can cover it at once.
  */
 class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = DecisionCache(),
@@ -24,7 +24,11 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
     var avgClassifyMs = 0.0
         private set
 
-    private class Todo(val region: Rect, val crop: Bitmap, val hash: String)
+    /** Regions of the last [judge] call with nothing in them, such as a picture still loading. */
+    var blanks: List<Rect> = emptyList()
+        private set
+
+    private class Todo(val region: Rect, val crop: Bitmap, val hash: String, val thumb: Thumb?)
 
     fun judge(frame: Bitmap, regions: List<Rect>, thresholds: Thresholds, knownBad: List<String>,
               explicitLabels: List<String>? = null, coverOnDevice: Boolean = true, askServer: Boolean = true,
@@ -33,11 +37,13 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
         val out = ArrayList<Finding>()
         fun emit(f: Finding) { out.add(f); onFinding?.invoke(f) }
         val todo = ArrayList<Todo>()
+        val blank = ArrayList<Rect>()
         for (r in regions) {
             if (Decide.isTiny(r.width(), r.height())) { metrics.count("regions_tiny"); continue }
             metrics.count("regions")
             val crop = Pixels.crop(frame, r)
-            val hashed = metrics.timed("hash_ms") { Pixels.dhashWithDetail(crop) }
+            val look = metrics.timed("hash_ms") { Pixels.look(crop) }
+            val hashed = look.hashed
             val hash = hashed.hash
             onHashed?.invoke(r, hash)
             if (!hashed.reliable) metrics.count("flat_hashes")
@@ -52,16 +58,21 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
                 if (cached.decision != Decision.SAFE) emit(Finding(r, cached.decision, cached.score, hash, emptyList(), null))
                 continue
             }
-            todo.add(Todo(r, crop, hash))
+            var thumb: Thumb? = null
+            if (!hashed.reliable) {
+                val kind = metrics.timed("plain_ms") { PlainCrop.kindOf(look.argb, look.width, look.height) }
+                if (kind == PlainCrop.Kind.BLANK) blank.add(r)
+                if (kind != PlainCrop.Kind.PICTURE) { metrics.count(if (kind == PlainCrop.Kind.BLANK) "plain_blank" else "plain_glyph"); continue }
+                thumb = Thumb.of(look.argb, look.width, look.height)
+                if (cache.lookalike(thumb) != null) { metrics.count("thumb_hits"); continue }
+            }
+            todo.add(Todo(r, crop, hash, thumb))
         }
-        val ordered = if (todo.size > 1 && scorer.hasGate) {
-            val risks = todo.map { metrics.timed("gate_ms") { scorer.gate(it.crop) } }
-            metrics.count("gate_sorts")
-            order(risks).map { todo[it] }
-        } else todo
-        for (t in ordered) {
+        blanks = blank
+        for (t in todo) {
             val r = t.region
             imagesScored++
+            metrics.count(if (t.thumb != null) "classified_flat" else "classified_detailed")
             val t0 = System.nanoTime()
             val classifier = scorer.classify(t.crop)
             val ms = (System.nanoTime() - t0) / 1_000_000.0
@@ -82,7 +93,7 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
                 emit(Finding(r, Decision.COVER, score, t.hash, labels, Pixels.jpeg(t.crop), ask = true))
                 continue
             }
-            cache.remember(Judged(decision, t.hash, score))
+            cache.remember(Judged(decision, t.hash, score), t.thumb)
             if (decision != Decision.SAFE) emit(Finding(r, decision, score, t.hash, labels, Pixels.jpeg(t.crop)))
         }
         return out
@@ -97,7 +108,7 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
         for (r in regions) {
             if (Decide.isTiny(r.width(), r.height())) continue
             val crop = Pixels.crop(frame, r)
-            val hashed = Pixels.dhashWithDetail(crop)
+            val hashed = Pixels.look(crop).hashed
             val classifier = scorer.classify(crop)
             var detector: Double? = null
             if (useDetector && maxOf(r.width(), r.height()) >= Decide.SMALL_CROP && scorer.detectorOutput != null) {
@@ -112,9 +123,4 @@ class Pipeline(private val scorer: Scorer, private val cache: DecisionCache = De
 
     /** The server's answer for a crop that was covered while unsure. */
     fun resolve(hash: String, decision: Decision, score: Double) { cache.remember(Judged(decision, hash, score)) }
-
-    companion object {
-        /** Indexes by the sorter's suspicion, highest first; ties keep screen order. */
-        fun order(risks: List<Double>): List<Int> = risks.indices.sortedByDescending { risks[it] }
-    }
 }

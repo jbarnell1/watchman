@@ -115,7 +115,8 @@ The client fetches `/api/v1/policy` when `policy_version` changed.
 ### GET /api/v1/policy/version
 Response 200: `{"policy_version": 7, "paused_until": null}`. No writes. Devices poll it every 30 s
 or so and fetch `/api/v1/policy` when the version or the pause changed, so settings apply within
-about a minute instead of at the next five-minute heartbeat (ADR-031).
+about a minute instead of at the next five-minute heartbeat (ADR-031). An Android phone on battery
+asks every two minutes and whenever the screen turns on (ADR-063).
 
 ### GET /api/v1/policy
 Response 200:
@@ -157,7 +158,8 @@ household's settings with that person's own values before answering, so two peop
 can run different postures.
 
 `exempt_apps` are apps not watched at all (ADR-030): while one is in front nothing is judged,
-covered or reported. Android applies it today.
+covered or reported, and one that shows beside or behind another app is not captured (ADR-064).
+The device stores the list and enforces it itself. Android applies it today.
 
 `block_whole_screen` (ADR-047, default false): true shows the full block screen when sure covers
 take more than 40% of the screen, with Continue anyway, which sends `block_passed`; false or absent

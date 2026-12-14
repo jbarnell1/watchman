@@ -24,7 +24,9 @@ import java.security.MessageDigest
 
 /**
  * The always-on part: heartbeats every five minutes and at once when the protection state changes,
- * the event queue every 30 seconds, policy when its version changes, models from the server.
+ * the event queue every 30 seconds, policy when its version changes, models from the server. With the
+ * screen on the policy is asked for every 30 seconds plugged in and every two minutes on battery, and
+ * at once when the screen comes on or Watchman is opened (ADR-063).
  */
 class WatchmanService : Service() {
     companion object {
@@ -55,7 +57,7 @@ class WatchmanService : Service() {
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_SCREEN_ON -> JudgeTally.shared.screenOn()
+                Intent.ACTION_SCREEN_ON -> { JudgeTally.shared.screenOn(); policyCheckedAt = 0 }
                 Intent.ACTION_SCREEN_OFF -> JudgeTally.shared.screenOff()
             }
         }
@@ -153,7 +155,13 @@ class WatchmanService : Service() {
                 flush()
                 // With the screen off nothing is watched, and the five-minute heartbeat already
                 // brings a changed policy; polling every 30 s kept Wi-Fi and Tailscale awake all night.
-                if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != false) checkPolicy()
+                val plugged = getSystemService(android.os.BatteryManager::class.java)?.isCharging != false
+                val sincePolicy = android.os.SystemClock.elapsedRealtime() - policyCheckedAt
+                if (getSystemService(android.os.PowerManager::class.java)?.isInteractive != false &&
+                    (plugged || policyCheckedAt == 0L || sincePolicy >= POLICY_ON_BATTERY_MS)) {
+                    policyCheckedAt = android.os.SystemClock.elapsedRealtime()
+                    checkPolicy()
+                }
                 val current = currentState()
                 val due = System.currentTimeMillis() - lastHeartbeatAt > 5 * 60 * 1000
                 if (due || current != lastReported) heartbeat(force = true)
@@ -226,7 +234,11 @@ class WatchmanService : Service() {
         }
     }
 
-    /** Settings changed on the portal reach the phone within about 30 s (ADR-031). */
+    /** When the policy was last asked for, on the elapsed clock; 0 asks on the next turn of [loop]. */
+    @Volatile private var policyCheckedAt = 0L
+    private val POLICY_ON_BATTERY_MS = 2 * 60 * 1000L - 5_000
+
+    /** Settings changed on the portal reach a phone in use within 30 s plugged in, two minutes on battery (ADR-031, ADR-063). */
     private fun checkPolicy() {
         val api = state.api() ?: return
         try {
@@ -252,14 +264,13 @@ class WatchmanService : Service() {
 
     private fun ensureModels(api: Api) {
         // Look at the manifest every few hours even when a classifier is in place: a newer server may
-        // offer a model this phone does not have yet (the sorter, ADR-034).
+        // offer another model.
         if (state.classifier != null && state.classifierFile(this).exists() &&
             System.currentTimeMillis() - manifestCheckedAt < MANIFEST_RECHECK_MS) return
         val manifest = api.manifest()
         val classifier = manifest.models.firstOrNull { it.role == "crop_classifier_int8" } ?: manifest.models.firstOrNull { it.role == "crop_classifier" } ?: return
         val detector = manifest.models.firstOrNull { it.role == "detector_small" }
-        val gate = manifest.models.firstOrNull { it.role == "crop_gate" }
-        for (entry in listOfNotNull(classifier, detector, gate)) {
+        for (entry in listOfNotNull(classifier, detector)) {
             val target = File(modelsDir(this), entry.file)
             if (target.exists() && sha256(target) == entry.sha256) continue
             Log.i(TAG, "downloading ${entry.file}")
@@ -271,8 +282,10 @@ class WatchmanService : Service() {
         }
         state.classifier = classifier
         state.detector = detector
-        state.gate = gate
         manifestCheckedAt = System.currentTimeMillis()
+        // What an older build or manifest left behind (the sorter, 10 MB).
+        val wanted = listOfNotNull(classifier.file, detector?.file)
+        modelsDir(this).listFiles()?.filter { it.isFile && it.name !in wanted }?.forEach { it.delete() }
     }
 
     private var manifestCheckedAt = 0L
@@ -302,6 +315,7 @@ class WatchmanService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        policyCheckedAt = 0
         if (intent?.action == ACTION_MISSED) {
             val watcher = app.watchman.android.capture.ScreenWatcher.instance
             val main = android.os.Handler(mainLooper)

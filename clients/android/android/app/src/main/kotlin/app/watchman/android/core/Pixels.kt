@@ -15,9 +15,14 @@ object Pixels {
         return out
     }
 
-    fun dhashWithDetail(bitmap: Bitmap): DHash.Hashed {
+    /** A crop's pixels (scaled down when large) with their fingerprint, read from the bitmap once. */
+    class Look(val argb: IntArray, val width: Int, val height: Int) {
+        val hashed: DHash.Hashed = DHash.computeWithDetail(argb, width, height)
+    }
+
+    fun look(bitmap: Bitmap): Look {
         val b = if (bitmap.width * bitmap.height > 512 * 512) Bitmap.createScaledBitmap(bitmap, 512, 512 * bitmap.height / bitmap.width, true) else bitmap
-        return DHash.computeWithDetail(argb(b), b.width, b.height)
+        return Look(argb(b), b.width, b.height)
     }
 
     fun dhash(bitmap: Bitmap): String {

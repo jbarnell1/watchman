@@ -19,12 +19,14 @@ import app.watchman.android.core.Decision
 import app.watchman.android.core.Finding
 import app.watchman.android.core.Iso
 import app.watchman.android.core.JudgeTally
+import app.watchman.android.core.LookPlan
 import app.watchman.android.core.SecureApps
 import app.watchman.android.core.RegionTracker
 import app.watchman.android.core.WatchLevel
 import app.watchman.android.core.Metrics
 import app.watchman.android.core.MetricsLog
 import app.watchman.android.core.OnnxScorer
+import app.watchman.android.core.PassPlan
 import app.watchman.android.core.Pipeline
 import app.watchman.android.core.Policy
 import app.watchman.android.core.Power
@@ -32,6 +34,7 @@ import app.watchman.android.core.PowerBudget
 import app.watchman.android.core.Region
 import app.watchman.android.core.SwitcherMatch
 import app.watchman.android.core.WatchmanEvent
+import app.watchman.android.access.WatchAccessibilityService
 import app.watchman.android.overlay.BlockActivity
 import app.watchman.android.overlay.OverlayManager
 import java.util.concurrent.Executor
@@ -48,12 +51,13 @@ import java.util.concurrent.Executors
  * region pass from the accessibility tree (coalesced) or the whole-screen tick. Android rate-limits
  * the API, so a frame younger than [MIN_FRAME_AGE_MS] is reused. A power budget stretches the tick
  * and drops the on-device detector as the battery falls; the ask band (ADR-022) sends the doubt to
- * the server instead. Lives as long as the accessibility service does.
+ * the server instead. On battery a still screen is looked at less often and a video that fills the
+ * screen is not judged twice (ADR-063, [LookPlan]). Lives as long as the accessibility service does.
  */
 /** A frame and where its top-left sits on the screen; [window] is true when it is one app window. */
 class Shot(val bitmap: Bitmap, val dx: Int, val dy: Int, val window: Boolean)
 
-class ScreenWatcher(private val service: AccessibilityService) {
+class ScreenWatcher(private val service: WatchAccessibilityService) {
     companion object {
         private const val TAG = "ScreenWatcher"
         const val REGION_COALESCE_MS = 400L
@@ -62,6 +66,17 @@ class ScreenWatcher(private val service: AccessibilityService) {
         const val MIN_FRAME_AGE_MS = 1000L
         /** How long a whole-screen check waits for the system's screenshot before moving on. */
         const val SCREENSHOT_TIMEOUT_MS = 5_000L
+        /** Strict mode reads the screen at most this often between passes. */
+        const val STRICT_READ_MS = 150L
+        /** An empty picture is looked at once more after this long: it was probably still loading. */
+        const val LOADING_MS = 1_000L
+        /** Empty places smaller than this are spacers, not pictures on their way. */
+        const val LOADING_MIN_SIDE = 100
+        /** An app not watched may be sliding over the screen this long before or after Android says so. */
+        const val PRIVATE_BEFORE_MS = 2_000L
+        const val PRIVATE_AFTER_MS = 1_200L
+        const val POWER_AGE_MS = 10_000L
+        const val SWITCHER_MS = 15 * 60 * 1000L
         @Volatile var instance: ScreenWatcher? = null
         @Volatile var lastError: String? = null
         @Volatile var avgClassifyMs: Double = 0.0
@@ -81,11 +96,12 @@ class ScreenWatcher(private val service: AccessibilityService) {
     private val overlay = OverlayManager(service)
     private var scorer: OnnxScorer? = null
     private var pipeline: Pipeline? = null
-    private var loadedGate: String? = null
+    private var loadedModels: String? = null
     private var latest: Bitmap? = null
     private var latestAt = 0L
     private var latestWindow: Shot? = null
     private var latestWindowAt = 0L
+    private var latestWindowId = -1
     private var frameSeq = 0L
     private var judgedSeq = -1L
     private var screenOff = false
@@ -93,10 +109,12 @@ class ScreenWatcher(private val service: AccessibilityService) {
     private var screensSkipped = 0
     private var framesTaken = 0
     private var asked = 0
-    private var pendingRegions: Triple<String, String?, List<RegionTracker.Region>>? = null
+    private val looks = LookPlan()
+    private var lastLookAt = 0L
     private val tracker = RegionTracker()
     /** Apps with covered pictures recently, by the name the switcher shows, and when (ADR-033). */
     private val coveredApps = HashMap<String, Long>()
+    @Volatile private var lastCoveredAt = 0L
     /** The pictures the app last reported; the timed tick re-checks them so patches stay put. */
     private var lastRegions: Triple<String, String?, List<RegionTracker.Region>>? = null
     private var regionPassScheduled = false
@@ -108,17 +126,28 @@ class ScreenWatcher(private val service: AccessibilityService) {
     private val flush = object : Runnable {
         override fun run() {
             if (stopped) return
+            countCpu()
             val m = metrics.takeMinute()
             if (!m.isEmpty) log.append(mapOf("t" to Iso.now(), "kind" to "minute") + m.toMap())
             handler.postDelayed(this, 60_000)
         }
     }
 
+    private var cpuSeen = android.os.Process.getElapsedCpuTime()
+
+    /** All CPU time the app used, so the Devices page shows what the timings above do not cover (ADR-063). */
+    private fun countCpu() {
+        val now = android.os.Process.getElapsedCpuTime()
+        metrics.count("cpu_ms", now - cpuSeen)
+        if (!power().plugged) metrics.count("cpu_on_battery_ms", now - cpuSeen)
+        cpuSeen = now
+    }
+
     private val screenReceiver = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
                 Intent.ACTION_SCREEN_OFF -> handler.post { screenOff = true; overlay.clear(); SecureApps.shared.clear() }
-                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> handler.post { screenOff = false; scheduleTick(0) }
+                Intent.ACTION_SCREEN_ON, Intent.ACTION_USER_PRESENT -> handler.post { screenOff = false; looks.restart(); scheduleTick(0) }
             }
         }
     }
@@ -139,19 +168,17 @@ class ScreenWatcher(private val service: AccessibilityService) {
     }
 
     private fun ensureModels(): Boolean {
-        // A model that arrived since loading (the sorter, ADR-034) means loading again.
-        val gateName = state.gateFile(service)?.takeIf { it.exists() }?.name
-        if (pipeline != null && gateName == loadedGate) return true
+        // Another model than the loaded one means loading again.
+        val wanted = "${state.classifier?.sha256} ${state.detector?.sha256}"
+        if (pipeline != null && wanted == loadedModels) return true
         scorer?.close()
         scorer = null
         pipeline = null
-        loadedGate = gateName
+        loadedModels = wanted
         val classifier = state.classifier ?: return false
         if (!state.classifierFile(service).exists()) return false
         return try {
-            val gateFile = state.gateFile(service)?.takeIf { it.exists() }
-            val s = OnnxScorer(classifier, state.classifierFile(service).absolutePath, state.detector, state.detectorFile(service)?.absolutePath,
-                state.gate.takeIf { gateFile != null }, gateFile?.absolutePath, metrics)
+            val s = OnnxScorer(classifier, state.classifierFile(service).absolutePath, state.detector, state.detectorFile(service)?.absolutePath, metrics)
             scorer = s
             pipeline = Pipeline(s, metrics = metrics)
             provider = s.provider
@@ -165,7 +192,17 @@ class ScreenWatcher(private val service: AccessibilityService) {
         }
     }
 
+    private var lastPower: Power? = null
+    private var lastPowerAt = 0L
+
+    /** The battery state, asked of the system at most every [POWER_AGE_MS]. */
     private fun power(): Power {
+        val now = android.os.SystemClock.elapsedRealtime()
+        lastPower?.let { if (now - lastPowerAt < POWER_AGE_MS) return it }
+        return readPower().also { lastPower = it; lastPowerAt = now }
+    }
+
+    private fun readPower(): Power {
         val i = service.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED)) ?: return Power(plugged = true, batteryPct = 100)
         val plugged = i.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) != 0
         val level = i.getIntExtra(BatteryManager.EXTRA_LEVEL, 100)
@@ -182,26 +219,32 @@ class ScreenWatcher(private val service: AccessibilityService) {
         val now = System.currentTimeMillis()
         val have = latest
         if (have != null && now - latestAt < MIN_FRAME_AGE_MS) { metrics.count("frames_reused"); then(have); return }
+        // Never a picture of an app that is not watched, also when it is only beside or behind another
+        // app (ADR-064). Before Android 14 one app's window cannot be captured alone, so a split
+        // screen is captured there and the excluded app painted out of it.
+        val sight = service.sight()
+        if (sight.launcher || (sight.excluded.isNotEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE)) {
+            metrics.count("captures_not_taken"); then(null); return
+        }
         val asked = System.nanoTime()
         service.takeScreenshot(Display.DEFAULT_DISPLAY, executor, object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                 metrics.time("screenshot_ms", (System.nanoTime() - asked) / 1_000_000.0)
                 val copyStart = System.nanoTime()
-                val hw = result.hardwareBuffer
-                val wrapped = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
-                val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                wrapped?.recycle()
-                hw.close()
+                val copy = softwareCopy(result, sight.excluded)
                 if (copy == null) { then(latest); return }
                 metrics.time("copy_ms", (System.nanoTime() - copyStart) / 1_000_000.0)
                 metrics.count("frames")
                 SecureApps.shared.clear()
-                latest?.recycle()
-                latest = copy
-                latestAt = System.currentTimeMillis()
-                frameSeq++
-                framesTaken++
-                then(copy)
+                val keep = {
+                    latest?.recycle()
+                    latest = copy
+                    latestAt = System.currentTimeMillis()
+                    frameSeq++
+                    framesTaken++
+                    then(copy)
+                }
+                hold(copy) { ok -> if (ok) keep() else then(null) }
             }
 
             override fun onFailure(errorCode: Int) {
@@ -212,6 +255,47 @@ class ScreenWatcher(private val service: AccessibilityService) {
                 }
             }
         })
+    }
+
+    /**
+     * Run [then] with whether [copy] may be used. An opening or closing app is drawn by the system at a
+     * size no window reports, and a screenshot may already be on its way when an app opens. So with
+     * apps the household does not watch, hold the picture a moment, unread, and throw it away if one of
+     * them was moving around it (ADR-064).
+     */
+    private fun hold(copy: Bitmap, then: (Boolean) -> Unit) {
+        if (!service.hasExempt()) { then(true); return }
+        val takenAt = android.os.SystemClock.uptimeMillis()
+        val before = service.sight().excluded
+        // Several looks, so a switcher opened and closed again within the hold is seen too.
+        fun check() {
+            if (stopped) { copy.recycle(); return }
+            val now = service.sight()
+            if (service.privateMovedAt > takenAt - PRIVATE_BEFORE_MS || now.launcher || now.excluded != before) {
+                metrics.count("captures_thrown_away")
+                copy.recycle()
+                then(false)
+                scheduleTick(PRIVATE_BEFORE_MS)
+            } else if (android.os.SystemClock.uptimeMillis() - takenAt >= PRIVATE_AFTER_MS) then(true)
+            else handler.postDelayed({ check() }, PRIVATE_AFTER_MS / 5)
+        }
+        check()
+    }
+
+    /** The screenshot as a bitmap the models can read, with [paintOut] (screen places) painted grey. */
+    private fun softwareCopy(result: AccessibilityService.ScreenshotResult, paintOut: List<Rect> = emptyList()): Bitmap? {
+        val hw = result.hardwareBuffer
+        val areas = if (paintOut.isEmpty() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) paintOut else paintOut + service.sight().excluded
+        val wrapped = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
+        val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, areas.isNotEmpty())
+        wrapped?.recycle()
+        hw.close()
+        if (copy != null && areas.isNotEmpty()) {
+            val canvas = android.graphics.Canvas(copy)
+            val paint = android.graphics.Paint().apply { color = android.graphics.Color.GRAY }
+            for (a in areas) canvas.drawRect(a, paint)
+        }
+        return copy
     }
 
     /**
@@ -243,29 +327,41 @@ class ScreenWatcher(private val service: AccessibilityService) {
             takeDisplay { b -> then(b?.let { Shot(it, 0, 0, window = false) }) }
             return
         }
+        takeWindow(win, then)
+    }
+
+    @androidx.annotation.RequiresApi(Build.VERSION_CODES.UPSIDE_DOWN_CAKE)
+    private fun takeWindow(win: AccessibilityWindowInfo, then: (Shot?) -> Unit) {
         val bounds = Rect().also { win.getBoundsInScreen(it) }
         val have = latestWindow
-        if (have != null && have.dx == bounds.left && have.dy == bounds.top && System.currentTimeMillis() - latestWindowAt < MIN_FRAME_AGE_MS) {
+        if (have != null && latestWindowId == win.id && have.dx == bounds.left && have.dy == bounds.top && System.currentTimeMillis() - latestWindowAt < MIN_FRAME_AGE_MS) {
             metrics.count("window_frames_reused"); then(have); return
         }
+        // The launcher's own window can hold an excluded app's thumbnail or widget; every other window
+        // holds one app only, and an excluded app's window is never asked for (ADR-064).
+        val pkg = win.root?.packageName?.toString()
+        val launcher = service.hasExempt() && pkg == service.launcherPackage()
+        if (service.isExempt(pkg) || (launcher && service.sight().launcher)) { metrics.count("captures_not_taken"); then(null); return }
         val asked = System.nanoTime()
         service.takeScreenshotOfWindow(win.id, executor, object : AccessibilityService.TakeScreenshotCallback {
             override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                 metrics.time("window_screenshot_ms", (System.nanoTime() - asked) / 1_000_000.0)
-                val hw = result.hardwareBuffer
-                val wrapped = Bitmap.wrapHardwareBuffer(hw, result.colorSpace)
-                val copy = wrapped?.copy(Bitmap.Config.ARGB_8888, false)
-                wrapped?.recycle()
-                hw.close()
+                val copyStart = System.nanoTime()
+                val copy = softwareCopy(result)
+                metrics.time("window_copy_ms", (System.nanoTime() - copyStart) / 1_000_000.0)
                 if (copy == null) { takeDisplay { b -> then(b?.let { Shot(it, 0, 0, window = false) }) }; return }
-                metrics.count("window_frames")
-                SecureApps.shared.clear()
-                latestWindow?.bitmap?.recycle()
-                val shot = Shot(copy, bounds.left, bounds.top, window = true)
-                latestWindow = shot
-                latestWindowAt = System.currentTimeMillis()
-                framesTaken++
-                then(shot)
+                val keep = {
+                    metrics.count("window_frames")
+                    SecureApps.shared.clear()
+                    latestWindow?.bitmap?.recycle()
+                    val shot = Shot(copy, bounds.left, bounds.top, window = true)
+                    latestWindow = shot
+                    latestWindowId = win.id
+                    latestWindowAt = System.currentTimeMillis()
+                    framesTaken++
+                    then(shot)
+                }
+                if (launcher) hold(copy) { ok -> if (ok) keep() else then(null) } else keep()
             }
 
             override fun onFailure(errorCode: Int) {
@@ -294,8 +390,11 @@ class ScreenWatcher(private val service: AccessibilityService) {
         val policy = state.effectivePolicy
         // Screen time nothing is meant to judge, so the server does not take it for a stalled watcher.
         JudgeTally.shared.unwatched(JudgeTally.PAUSED, policy.isPaused())
-        JudgeTally.shared.unwatched(JudgeTally.EXEMPT,
-            policy.exemptApps?.contains(app.watchman.android.access.WatchAccessibilityService.foregroundPackage) == true)
+        // Beside an app that is not watched, the other apps on screen still are: each by its own window.
+        val sight = service.sight()
+        val beside = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE && sight.excluded.isNotEmpty()) sight.others else emptyList()
+        JudgeTally.shared.unwatched(JudgeTally.EXEMPT, beside.isEmpty() &&
+            (sight.launcher || policy.exemptApps?.contains(app.watchman.android.access.WatchAccessibilityService.foregroundPackage) == true))
         if (!ensureModels()) { scheduleTick(30_000); return }
         val p = power()
         budget = PowerBudget.describe(p)
@@ -308,6 +407,10 @@ class ScreenWatcher(private val service: AccessibilityService) {
         when {
             policy.isPaused() -> { overlay.clear(); scheduleTick(interval) }
             screenOff -> scheduleTick(interval)
+            beside.isNotEmpty() -> {
+                scheduleTick(interval)
+                lookAtWindows(beside, p, policy)
+            }
             policy.exemptApps?.contains(app.watchman.android.access.WatchAccessibilityService.foregroundPackage) == true -> {
                 metrics.count("exempt_ticks")
                 overlay.clear()
@@ -317,6 +420,19 @@ class ScreenWatcher(private val service: AccessibilityService) {
                 // Book the next check before asking for a screenshot: if the system never calls back,
                 // the chain still continues instead of stopping for good (ADR-039).
                 scheduleTick(interval + SCREENSHOT_TIMEOUT_MS)
+                lastLookAt = android.os.SystemClock.uptimeMillis()
+                val known = lastRegions?.takeIf { level == WatchLevel.REALTIME && it.first == front }
+                val moving = known != null && tracker.moving(known.third)
+                // The video is judged by the re-check below, at its own size; the rest of the screen every few ticks.
+                val videoShare = known?.third?.filter { it.video }?.maxOfOrNull { it.area }?.let { it / screenArea() } ?: 0.0
+                if (!looks.wholeDue(p.plugged, videoShare)) {
+                    metrics.count("whole_skipped_video")
+                    known?.let { (lp, lu, lr) -> regionPass(lp, lu, lr, recheck = true) }
+                    scheduleTick(interval)
+                    return
+                }
+                looks.starting()
+                val clear = !overlay.covering()
                 takeDisplay { frame ->
                     if (frame != null && frameSeq != judgedSeq) {
                         judgedSeq = frameSeq
@@ -324,54 +440,144 @@ class ScreenWatcher(private val service: AccessibilityService) {
                         metrics.count("screens_judged")
                         judge(Shot(frame, 0, 0, window = false), listOf(Rect(0, 0, frame.width, frame.height)),
                             app.watchman.android.access.WatchAccessibilityService.foregroundPackage,
-                            app.watchman.android.access.WatchAccessibilityService.lastUrl, p, policy)
+                            app.watchman.android.access.WatchAccessibilityService.lastUrl, p, policy) { _, hash -> looks.looked(hash) }
                     } else {
                         screensSkipped++
                         metrics.count("screens_unchanged")
                     }
                     // A still screen sends no accessibility events, so nothing else would keep its patches
-                    // fresh: re-check the pictures the app last reported (cache hits, a hash each).
-                    lastRegions?.let { (lp, lu, lr) ->
-                        if (level == WatchLevel.REALTIME && lp == front) regionPass(lp, lu, lr, recheck = true)
+                    // fresh: re-check the pictures the app last reported (cache hits, a hash each). With
+                    // nothing covered and nothing changed for two looks there is nothing to keep fresh.
+                    if (known != null) {
+                        if (!p.plugged && looks.still && !moving && !overlay.covering()) metrics.count("rechecks_skipped")
+                        else regionPass(known.first, known.second, known.third, recheck = true,
+                            // With nothing covered, the frame just taken shows every picture: no second screenshot.
+                            taken = frame?.takeIf { clear }?.let { Shot(it, 0, 0, window = false) })
                     }
                     updateWork()
-                    scheduleTick(interval)
+                    val stretch = looks.stretch(p.plugged, moving)
+                    if (stretch > 1) metrics.count("looks_stretched")
+                    scheduleTick(interval * stretch)
                 }
             }
         }
     }
 
-    /** Called by the accessibility service with image rectangles in screen pixels; one pass per [REGION_COALESCE_MS] with the latest set. */
-    fun judgeRegions(pkg: String, url: String?, regions: List<RegionTracker.Region>) {
+    /** Judge each of these app windows as a whole, one after the other. */
+    private fun lookAtWindows(windows: List<Pair<AccessibilityWindowInfo, String>>, p: Power, policy: Policy) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) return
+        val (win, pkg) = windows.firstOrNull() ?: return
+        takeWindow(win) { shot ->
+            if (shot != null && shot.window) {
+                screensExamined++
+                metrics.count("windows_judged")
+                judge(shot, listOf(Rect(shot.dx, shot.dy, shot.dx + shot.bitmap.width, shot.dy + shot.bitmap.height)), pkg, null, p, policy)
+                updateWork()
+            }
+            lookAtWindows(windows.drop(1), p, policy)
+        }
+    }
+
+    private fun screenArea(): Double = service.resources.displayMetrics.let { it.widthPixels.toDouble() * it.heightPixels }
+
+    /** Something on screen may have changed, in the app or over it: a look that was put off is due again. */
+    fun screenChanged() {
+        if (!looks.changed()) return
         handler.post {
             val policy = state.effectivePolicy
-            if (policy.levelOf(pkg) == WatchLevel.CHECKED) { metrics.count("checked_skips"); return@post }
-            // Strict mode in risky apps: new pictures are covered now, from their position alone,
-            // and the region pass below lifts the ones judged safe (ADR-040). Not while a list is
-            // moving: the next scroll event would lift the cover again (ADR-045).
-            if (!scrolling() && policy.strictMode && policy.coverOnDevice != false && pkg in policy.riskyApps) {
-                val fresh = tracker.fresh(regions)
-                if (fresh.isNotEmpty()) {
-                    metrics.count("strict_covers", fresh.size.toLong())
-                    overlay.coverPending(fresh.map { rectOf(it) })
-                }
-            }
-            pendingRegions = Triple(pkg, url, regions)
-            if (regionPassScheduled) return@post
-            regionPassScheduled = true
-            handler.postDelayed(object : Runnable {
-                override fun run() {
-                    // A pass while the list moves would cover where pictures were: wait until it settles.
-                    val wait = scrollSettlesAt - android.os.SystemClock.uptimeMillis()
-                    if (wait > 0) { handler.postDelayed(this, wait); return }
-                    regionPassScheduled = false
-                    val (p, u, r) = pendingRegions ?: return
-                    pendingRegions = null
-                    lastRegions = Triple(p, u, r)
-                    regionPass(p, u, r)
-                }
-            }, REGION_COALESCE_MS)
+            val baseS = if (policy.levelOf(WatchAccessibilityService.foregroundPackage) == WatchLevel.CHECKED) (policy.checkedIntervalS ?: 60) else policy.wholeScreenIntervalS
+            val due = lastLookAt + baseS * 1000L * PowerBudget.intervalMultiplier(power())
+            scheduleTick(maxOf(0L, due - android.os.SystemClock.uptimeMillis()))
         }
+    }
+
+    @Volatile private var changeNoted = false
+
+    /**
+     * The accessibility service saw [pkg] change. The pictures are read when the pass runs, once per
+     * [REGION_COALESCE_MS], however many changes came in (ADR-063).
+     */
+    fun changed(pkg: String) {
+        screenChanged()
+        if (changeNoted) return
+        changeNoted = true
+        handler.post {
+            changeNoted = false
+            if (state.effectivePolicy.levelOf(pkg) == WatchLevel.CHECKED) { metrics.count("checked_skips"); return@post }
+            coverNew()
+            schedulePass(REGION_COALESCE_MS)
+        }
+    }
+
+    private var strictReadAt = 0L
+    private var strictScheduled = false
+
+    /**
+     * Strict mode in risky apps: new pictures are covered now, from their position alone, and the
+     * region pass that follows lifts the ones judged safe (ADR-040). Not while a list is moving: the
+     * next scroll event would lift the cover again (ADR-045).
+     */
+    private fun coverNew() {
+        val policy = state.effectivePolicy
+        if (scrolling() || !policy.strictMode || policy.coverOnDevice == false ||
+            WatchAccessibilityService.foregroundPackage !in policy.riskyApps) return
+        val wait = strictReadAt + STRICT_READ_MS - android.os.SystemClock.uptimeMillis()
+        if (wait > 0) {
+            if (!strictScheduled) {
+                strictScheduled = true
+                handler.postDelayed({ strictScheduled = false; if (!stopped) coverNew() }, wait)
+            }
+            return
+        }
+        strictReadAt = android.os.SystemClock.uptimeMillis()
+        val seen = service.readPictures()?.takeIf { it.pkg in policy.riskyApps } ?: return
+        val fresh = tracker.fresh(seen.regions)
+        if (fresh.isNotEmpty()) {
+            metrics.count("strict_covers", fresh.size.toLong())
+            overlay.coverPending(fresh.map { rectOf(it) })
+        }
+    }
+
+    private fun schedulePass(delayMs: Long) {
+        if (regionPassScheduled) return
+        regionPassScheduled = true
+        handler.postDelayed(object : Runnable {
+            override fun run() {
+                // A pass while the list moves would cover where pictures were: wait until it settles.
+                val wait = scrollSettlesAt - android.os.SystemClock.uptimeMillis()
+                if (wait > 0) { handler.postDelayed(this, wait); return }
+                regionPassScheduled = false
+                if (stopped || screenOff || state.effectivePolicy.isPaused()) return
+                val seen = service.readPictures() ?: return
+                if (seen.regions.isEmpty() || state.effectivePolicy.levelOf(seen.pkg) == WatchLevel.CHECKED) return
+                lastRegions = Triple(seen.pkg, seen.url, seen.regions)
+                // A screenshot older than the change cannot show it, so wait for the next one instead of
+                // judging the last one again. A change meanwhile schedules its own pass, which reads the
+                // pictures again and goes sooner if one is new (ADR-063).
+                handler.removeCallbacks(latePass)
+                val gap = passes.gapMs(power().plugged, seen.pkg in state.effectivePolicy.riskyApps,
+                    newPicture = tracker.fresh(seen.regions).isNotEmpty())
+                val early = (maxOf(latestWindowAt, passShotAt) + gap - System.currentTimeMillis()).coerceAtMost(gap)
+                if (early > 0) { metrics.count("passes_put_off"); handler.postDelayed(latePass, early); return }
+                regionPass(seen.pkg, seen.url, seen.regions)
+            }
+        }, delayMs)
+    }
+
+    private val passes = PassPlan()
+    private var passShotAt = 0L
+    private val latePass = Runnable { schedulePass(0) }
+
+    /** Places that were empty when last looked at and have had their second look. */
+    private val loading = HashSet<Rect>()
+
+    /**
+     * A picture that is still loading is an empty place, and an app does not always say when it
+     * arrives. Look once more at places that were not empty before.
+     */
+    private fun lookAgainAtEmpty(blanks: List<Rect>) {
+        if (loading.size > 500) loading.clear()
+        if (blanks.count { minOf(it.width(), it.height()) >= LOADING_MIN_SIDE && loading.add(it) } > 0) { metrics.count("loading_passes"); schedulePass(LOADING_MS) }
     }
 
     /**
@@ -406,7 +612,8 @@ class ScreenWatcher(private val service: AccessibilityService) {
     /** A new app came to the front: look at it now instead of at the next tick, whatever its level. */
     fun foregroundChanged() {
         SecureApps.shared.clear()
-        handler.post { scheduleTick(0) }
+        looks.restart()
+        handler.post { loading.clear(); passes.restart(); scheduleTick(0) }
     }
 
     @Volatile private var scrollSettlesAt = 0L
@@ -433,7 +640,7 @@ class ScreenWatcher(private val service: AccessibilityService) {
     /** Judge the pictures the app reports. Cached pictures cost a hash, so re-checking is cheap. */
     private fun rectOf(g: RegionTracker.Region) = Rect(g.left, g.top, g.right, g.bottom)
 
-    private fun regionPass(p: String, u: String?, tracked: List<RegionTracker.Region>, recheck: Boolean = false) {
+    private fun regionPass(p: String, u: String?, tracked: List<RegionTracker.Region>, recheck: Boolean = false, taken: Shot? = null) {
         val policy = state.effectivePolicy
         if (stopped || screenOff || policy.isPaused() || !ensureModels()) return
         // Videos and live pictures are judged at the video cadence; pictures inside a video are
@@ -449,9 +656,14 @@ class ScreenWatcher(private val service: AccessibilityService) {
         if (plan.judge.isEmpty()) { metrics.count("region_passes_skipped"); return }
         val r = plan.judge.map { rectOf(it) }
         val keys = plan.judge.associate { rectOf(it) to it.key }
-        takeAppWindow { shot ->
-            if (shot == null) return@takeAppWindow
+        if (taken == null && p == service.launcherPackage() && service.hasExempt() &&
+            android.os.SystemClock.uptimeMillis() - service.privateMovedAt < PRIVATE_BEFORE_MS) { schedulePass(PRIVATE_BEFORE_MS); return }
+        val take: ((Shot?) -> Unit) -> Unit = if (taken != null) { then -> then(taken) } else ::takeAppWindow
+        take { shot ->
+            if (shot == null) return@take
             metrics.count(if (recheck) "region_rechecks" else "region_passes")
+            if (taken == null) passShotAt = System.currentTimeMillis()
+            var changed = false
             // A display shot contains our own patches: a picture under a patch cannot be seen,
             // so its patch is kept while the picture's rectangle is still on screen.
             val todo = if (shot.window) r else {
@@ -460,8 +672,10 @@ class ScreenWatcher(private val service: AccessibilityService) {
                 r.filter { it !in held }
             }
             judge(shot, todo, p, u, power(), policy, replace = shot.window, keep = keep) { screenRect, hash ->
-                keys[screenRect]?.let { tracker.judged(it, hash) }
+                keys[screenRect]?.let { if (tracker.judged(it, hash)) changed = true }
             }
+            if (!recheck || changed) passes.passed(changed)
+            if (!recheck) pipeline?.blanks?.map { b -> Rect(b).apply { offset(shot.dx, shot.dy) } }?.let { lookAgainAtEmpty(it) }
             updateWork()
         }
     }
@@ -503,12 +717,15 @@ class ScreenWatcher(private val service: AccessibilityService) {
         apply(onScreen, pkg, url, shot, replace, keep)
     }
 
+    /** Did anything get covered recently enough for the app switcher to show it? */
+    fun coveredLately(): Boolean = System.currentTimeMillis() - lastCoveredAt < SWITCHER_MS
+
     /** In the app switcher: blank the thumbnail of every app that had covered pictures in the last 15 minutes. */
     fun coverSwitcher(tiles: List<Pair<Rect, String>>) {
         if (tiles.isEmpty()) return
         handler.post {
             val now = System.currentTimeMillis()
-            coveredApps.entries.removeIf { now - it.value > 15 * 60 * 1000 }
+            coveredApps.entries.removeIf { now - it.value > SWITCHER_MS }
             val hits = tiles.filter { (_, label) -> SwitcherMatch.matches(label, coveredApps.keys) }.map { it.first }
             if (hits.isNotEmpty()) metrics.count("switcher_tiles_covered", hits.size.toLong())
             overlay.coverSolid(hits)
@@ -526,7 +743,10 @@ class ScreenWatcher(private val service: AccessibilityService) {
         pipeline?.let { avgClassifyMs = it.avgClassifyMs }
         val coverOnDevice = state.effectivePolicy.coverOnDevice != false
         val covered = findings.filter { it.decision == Decision.COVER }
-        if (covered.isNotEmpty()) coveredApps[appLabel(pkg)] = System.currentTimeMillis()
+        if (covered.isNotEmpty()) {
+            lastCoveredAt = System.currentTimeMillis()
+            coveredApps[appLabel(pkg)] = lastCoveredAt
+        }
         // Only sure covers can take over the screen: an unsure one is a patch while the server is
         // asked, and a safe answer lifts it. Three whole-screen blocks on 2026-11-02 were unsure
         // detector hits (0.56 to 0.75) that the server then scored 0.01 to 0.11 (ADR-036).
