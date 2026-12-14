@@ -77,7 +77,7 @@
   {% if peeks %}
   <ul class="rows">
     {% for p in peeks %}
-    <li class="row"><div class="row-main"><div class="t1">{{ p.partner_name }}</div><div class="t2">{{ p.app or 'image' }} from {{ when(p.event_at) }}</div></div><div class="row-side t2">{{ when(p.at) }}</div></li>
+    <li class="row"><div class="row-main"><div class="t1">{{ p.partner_name }}</div><div class="t2">{{ app_names.get(p.app, p.app) or 'image' }} from {{ when(p.event_at) }}</div></div><div class="row-side t2">{{ when(p.at) }}</div></li>
     {% endfor %}
   </ul>
   {% else %}<p class="empty">No partner has peeked at an image.</p>{% endif %}
@@ -102,7 +102,7 @@
           {% elif e.type == 'app_updated' %}{% set dt = json.loads(e.detail) %}Updated to {{ dt.to }}<span class="dim"> · from {{ dt.from }}</span>
           {% elif e.type == 'pause_started' %}Pause started{% elif e.type == 'pause_ended' %}Pause ended
           {% elif e.type == 'daily_stats' %}Daily summary{% else %}{{ e.type }}{% endif %}
-          {% if e.app %}<span class="dim">· {{ e.app }}</span>{% endif %}
+          {% if e.app %}<span class="dim">· <span title="{{ e.app }}">{{ app_names.get(e.app, e.app) }}</span></span>{% endif %}
         </div>
         <div class="t2">{% if e.sealed %}<span data-sealed="{{ e.sealed }}" data-aad="{{ e.id }}">sealed for partners</span>{% elif e.url %}{{ e.url|truncate(80) }}{% elif e.title %}{{ e.title|truncate(80) }}{% elif e.type in ('image_covered','image_flagged','screen_blocked') and e.region %}{% set r = json.loads(e.region) %}{{ r.w }} × {{ r.h }} px{% if e.second_opinion is not none %} · second opinion {{ '%.2f'|format(e.second_opinion) }}{% endif %}{% else %}&nbsp;{% endif %}</div>
       </div>

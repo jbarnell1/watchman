@@ -208,6 +208,19 @@ label.check input { width: 16px; height: 16px; margin: 0; }
 .spanel { background: var(--surface); border-radius: var(--radius-card); padding: var(--card-pad); max-width: 700px; }
 .spanel h3 { margin-bottom: 8px; }
 .presets { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 14px; }
+.picker { border-bottom: 1px solid var(--rule); padding: 12px 0; }
+.picker:first-child { padding-top: 0; }
+.picker summary { cursor: pointer; display: flex; justify-content: space-between; gap: 16px; list-style: none; }
+.picker summary::-webkit-details-marker { display: none; }
+.picker summary::after { content: "Change"; color: var(--muted); font-size: var(--fs-small); }
+.picker[open] summary::after { content: "Close"; }
+.picker > p { margin: 8px 0 12px; }
+.plabel { font-weight: 500; flex: none; }
+.pchosen { color: var(--muted); flex: 1; text-align: right; overflow-wrap: anywhere; }
+.plist { max-height: 264px; overflow-y: auto; border: 1px solid var(--border); border-radius: var(--radius-control); padding: 4px 12px; margin-top: 8px; }
+.plist label.check { margin: 0; padding: 7px 0; overflow-wrap: anywhere; }
+.plist label.check input { flex: none; }
+.plist label[hidden] { display: none; }
 .sactions { display: flex; gap: 8px; padding: 20px 0 0; border-top: 1px solid var(--border); }
 .inline-add { margin-top: 16px; padding-top: 16px; border-top: 1px solid var(--rule); }
 .timing { display: flex; flex-wrap: wrap; align-items: flex-end; gap: 8px 16px; margin: 8px 0 4px; }

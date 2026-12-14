@@ -66,6 +66,11 @@ class AppState private constructor(context: Context) {
         get() = prefs.get("clean_stop") == "1"
         set(v) { prefs.put("clean_stop", if (v) "1" else null) }
 
+    /** The app list the server last accepted, as [AppList.fingerprint]. */
+    var appsSent: String?
+        get() = prefs.get("apps_sent")
+        set(v) { prefs.put("apps_sent", v) }
+
     var classifier: ModelEntry?
         get() = keptClassifier.get()
         set(v) { keptClassifier.set(v) }

@@ -13,6 +13,27 @@
 
 {% macro lock(key) %}{% if locked and key in locked_keys %}<span class="lock" title="tightening is free; loosening needs a partner's settings code">locked</span>{% endif %}{% endmacro %}
 
+{# One app list: boxes by name for what the phones have, typed identifiers for the rest (ADR-066). #}
+{% macro picker(key, label, help) %}
+{% set have = settings[key] %}{% set typed = have|reject('in', pickable)|list %}{% set ticked = have|select('in', pickable)|list %}
+<details class="picker">
+  <summary><span class="plabel">{{ label }}</span><span class="pchosen" data-typed="{{ typed|length }}"></span></summary>
+  <p class="t2">{{ help }}</p>
+  {% if pickable %}
+  <input type="search" class="pfind" placeholder="Find an app" aria-label="Find an app for {{ label }}">
+  <div class="plist">
+    {% set all = pickable.values()|list %}
+    {% for id, name in pickable.items() if id in have %}{{ choice(key, id, name, true, all) }}{% endfor %}
+    {% for id, name in pickable.items() if id not in have %}{{ choice(key, id, name, false, all) }}{% endfor %}
+    <p class="t2 pnone" hidden>No app on the phone matches.</p>
+  </div>
+  {% else %}<p class="t2">Apps appear here by name once a phone runs Watchman 0.2.8 or later. Until then, type identifiers.</p>{% endif %}
+  <label for="{{ key }}">{{ 'Not on a phone here, one identifier per line' if pickable else 'Identifiers, one per line' }}</label>
+  <textarea id="{{ key }}" name="{{ key }}" rows="{{ [2, [typed|length, 6]|min]|max }}">{{ typed|join('\n') }}</textarea>
+</details>
+{% endmacro %}
+{% macro choice(key, id, name, on, all) %}<label class="check" title="{{ id }}"><input type="checkbox" name="{{ key }}" value="{{ id }}" {% if on %}checked{% endif %}> <span>{{ name }}{% if all.count(name) > 1 %} <span class="t2">{{ id }}</span>{% endif %}</span></label>{% endmacro %}
+
 {% if area == 'general' %}
 <form method="post" action="/settings/general" class="settings">
   <div class="srow"><div class="slabel"><h2>Household {{ lock('timezone') }}</h2><p>The name devices and emails show, and the time zone the digest keeps.</p></div><div class="spanel">
@@ -102,20 +123,18 @@
       <option value="strict" {% if settings.coverage == 'strict' %}selected{% endif %}>Strict: also bare bellies and armpits</option>
     </select>
   </div></div>
-  <div class="srow"><div class="slabel"><h2>Apps {{ lock('blocked_apps') }}</h2><p>One identifier per line. Android package names, Windows process names, iOS bundle IDs; each device ignores the ones that are not its own.</p></div><div class="spanel">
+  <div class="srow"><div class="slabel"><h2>Apps {{ lock('blocked_apps') }}</h2><p>Open a list and tick apps by name. Windows programs and apps that are not on a phone go in by identifier; each device ignores the ones that are not its own.</p></div><div class="spanel">
+    {{ picker('exempt_apps', 'Not watched', 'The phone never captures these apps, for example a family photo library. The same picture shown by another app is still judged. Partners are told when an app is added. Android only for now.') }}
+    {{ picker('blocked_apps', 'Blocked', 'These apps do not open.') }}
+    {{ picker('risky_apps', 'Risky', 'Checked hardest: pictures are looked at without delay, and strict mode applies here.') }}
+    {{ picker('realtime_apps', 'Always in real time', 'Every picture is judged as it appears. This costs the most battery. Android only for now.') }}
+    {{ picker('checked_apps', 'Checked now and then', 'A whole-screen look every ' ~ settings.checked_interval_s ~ ' s that still blurs and reports what it finds. Android only for now.') }}
     <label for="protected_browser">Protected browser</label><input id="protected_browser" name="protected_browser" value="{{ settings.protected_browser }}">
-    <label for="risky_apps">Risky apps (strict mode applies)</label><textarea id="risky_apps" name="risky_apps" rows="4">{{ settings.risky_apps|join('\n') }}</textarea>
-    <label for="blocked_apps">Blocked apps</label><textarea id="blocked_apps" name="blocked_apps" rows="6">{{ settings.blocked_apps|join('\n') }}</textarea>
-    <label for="exempt_apps">Not watched</label><textarea id="exempt_apps" name="exempt_apps" rows="3" placeholder="com.google.android.apps.photos">{{ settings.exempt_apps|join('\n') }}</textarea>
-    <p class="t2">The phone never captures these apps, for example a family photo library (com.google.android.apps.photos). The same picture shown by another app is still judged. Partners see this list in the digest; with locks on, adding to it needs a partner code. Android only for now.</p>
     <label for="watch_default">Other apps are watched</label>
     <select id="watch_default" name="watch_default">
       <option value="realtime" {% if settings.watch_default == 'realtime' %}selected{% endif %}>In real time: every picture judged and blurred as it appears</option>
       <option value="checked" {% if settings.watch_default == 'checked' %}selected{% endif %}>Checked now and then: the whole screen every {{ settings.checked_interval_s }} s</option>
     </select>
-    <label for="realtime_apps">Always in real time</label><textarea id="realtime_apps" name="realtime_apps" rows="5">{{ settings.realtime_apps|join('\n') }}</textarea>
-    <label for="checked_apps">Checked now and then</label><textarea id="checked_apps" name="checked_apps" rows="3" placeholder="com.google.android.gm">{{ settings.checked_apps|join('\n') }}</textarea>
-    <p class="t2">Real time judges each picture as it appears and costs the most battery. Checked apps get a whole-screen look every {{ settings.checked_interval_s }} s that still blurs and reports what it finds. With locks on, moving an app to a lighter level needs a partner code. Android only for now.</p>
   </div></div>
   <div class="srow"><div class="slabel"><h2>Timing {{ lock('sample_interval_s') }}</h2><p>Seconds between accountability samples and whole-screen passes; minutes of silence before a device counts as tampered with; hours between reminders while a device stays off or silent.</p></div><div class="spanel">
     <div class="pair three">
@@ -153,6 +172,25 @@
       if (el.type === 'checkbox') el.checked = value; else el.value = value;
     }
   });
+  for (const picker of document.querySelectorAll('.picker')) {
+    const rows = [...picker.querySelectorAll('.plist label')], typed = picker.querySelector('textarea');
+    const find = picker.querySelector('.pfind'), none = picker.querySelector('.pnone'), out = picker.querySelector('.pchosen');
+    const show = () => {
+      const names = rows.filter(r => r.querySelector('input').checked).map(r => r.querySelector('span').firstChild.textContent.trim());
+      const others = typed.value.split('\n').filter(l => l.trim()).length;
+      const parts = names.length > 3 ? [...names.slice(0, 3), (names.length - 3) + ' more'] : names;
+      if (others) parts.push(others + (rows.length ? ' not on a phone here' : others === 1 ? ' app' : ' apps'));
+      out.textContent = parts.join(', ') || 'None';
+    };
+    picker.addEventListener('input', show); show();
+    if (!find) continue;
+    find.addEventListener('keydown', e => { if (e.key === 'Enter') e.preventDefault(); });
+    find.addEventListener('input', () => {
+      const q = find.value.trim().toLowerCase();
+      for (const r of rows) r.hidden = !(r.textContent + ' ' + r.title).toLowerCase().includes(q);
+      none.hidden = rows.some(r => !r.hidden);
+    });
+  }
 </script>
 
 {% elif area == 'email' %}

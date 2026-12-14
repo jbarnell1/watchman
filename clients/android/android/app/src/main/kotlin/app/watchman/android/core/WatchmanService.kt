@@ -186,6 +186,7 @@ class WatchmanService : Service() {
     )
 
     private val heartbeatLock = Any()
+    private val appList by lazy { AppList(this, state) }
 
     private fun heartbeat(force: Boolean) {
         val api = state.api() ?: return
@@ -224,6 +225,7 @@ class WatchmanService : Service() {
                     state.policy = api.policy()
                 }
                 ensureModels(api)
+                appList.sendIfChanged(api)
             } catch (e: ApiException) {
                 noteApiError(e)
                 Log.w(TAG, "heartbeat", e)

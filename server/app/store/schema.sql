@@ -76,6 +76,14 @@ CREATE TABLE IF NOT EXISTS devices (
   held_since        TEXT
 );
 
+-- The apps on a phone, identifier to name (ADR-066). Replaced when the phone sends a new list, gone
+-- when the device is removed.
+CREATE TABLE IF NOT EXISTS device_apps (
+  device_id  TEXT PRIMARY KEY REFERENCES devices(id),
+  apps       TEXT NOT NULL,          -- JSON {identifier: name}
+  updated_at TEXT NOT NULL
+);
+
 -- One row per heartbeat, so the portal can draw coverage and the digest can count protected hours.
 -- Purged with event retention.
 CREATE TABLE IF NOT EXISTS heartbeats (

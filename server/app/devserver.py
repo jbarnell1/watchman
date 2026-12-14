@@ -33,6 +33,16 @@ from app.services.context import Context
 LOGINS = {"owner": "alex@example.com", "sam": "sam@example.com", "pat": "pat@example.com"}
 
 
+PHONE_APPS = {
+    "com.google.android.apps.photos": "Photos", "com.android.chrome": "Chrome", "com.google.android.youtube": "YouTube",
+    "com.instagram.android": "Instagram", "com.google.android.gm": "Gmail", "com.google.android.calendar": "Calendar",
+    "com.google.android.apps.maps": "Maps", "com.google.android.deskclock": "Clock", "com.android.settings": "Settings",
+    "com.google.android.calculator": "Calculator", "com.reddit.frontpage": "Reddit", "org.mozilla.firefox": "Firefox",
+    "com.google.android.apps.messaging": "Messages", "com.whatsapp": "WhatsApp", "com.example.notes": "Notes",
+    "com.example.othernotes": "Notes", "com.spotify.music": "Spotify", "com.google.android.contacts": "Contacts",
+}
+
+
 class DevIdentity(IdentityProvider):
     def identify(self, request: Request) -> Identity | None:
         who = request.cookies.get("dev_login", "owner")
@@ -67,6 +77,7 @@ def seed(ctx: Context) -> None:
         ctx.settings.set("setup_complete", True)
         ctx.settings.set("adguard_url", "http://127.0.0.1:3053")
         pixel, _ = ctx.devices.add_device(person, "Alex's phone", "android", "app", "0.1.0")
+        ctx.devices.put_apps(pixel, PHONE_APPS)
         pc, _ = ctx.devices.add_device(person, "family-pc", "windows", "service", "0.1.0")
         ext, _ = ctx.devices.add_device(person, "Firefox on Alex's phone", "firefox-android", "extension", "0.1.0")
 

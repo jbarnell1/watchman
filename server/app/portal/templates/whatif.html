@@ -34,7 +34,7 @@
     <tbody>
     {% for row in result.apps + [result.total] %}
     <tr class="{% if loop.last %}total{% endif %}">
-      <td>{{ row.app }}</td>
+      <td title="{{ row.app }}">{{ app_names.get(row.app, row.app) }}</td>
       {% for key, label in measures %}<td class="num" data-measure="{{ key }}">{{ cell(row.current[key], row.proposed[key]) }}</td>{% endfor %}
       <td class="num">{{ row.known_bad }}</td>
     </tr>

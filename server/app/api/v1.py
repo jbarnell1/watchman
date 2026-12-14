@@ -9,7 +9,7 @@ from pathlib import Path
 from fastapi import APIRouter, Depends, Request, Response
 from fastapi.responses import FileResponse, JSONResponse
 
-from app.services import heartbeat, intake, pairing, policy, unlock
+from app.services import apps, heartbeat, intake, pairing, policy, unlock
 from app.services.context import Context
 from app.services.errors import NotFound, Unauthorized
 
@@ -39,6 +39,13 @@ async def pair(body: dict, ctx: Context = Depends(get_ctx)) -> dict:
 async def post_heartbeat(body: dict, device: sqlite3.Row = Depends(current_device),
                          ctx: Context = Depends(get_ctx)) -> dict:
     return heartbeat.record(ctx, device, body)
+
+
+@router.put("/apps", status_code=204)
+async def put_apps(body: dict, device: sqlite3.Row = Depends(current_device),
+                   ctx: Context = Depends(get_ctx)) -> Response:
+    apps.save(ctx, device, body)
+    return Response(status_code=204)
 
 
 @router.get("/policy")
