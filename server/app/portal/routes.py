@@ -20,6 +20,7 @@ from app.portal.viewer import Viewer, pick_person, require_viewer
 from app.services import (
     alerts,
     approvals,
+    apps,
     attempts,
     digest,
     downloads,
@@ -87,6 +88,7 @@ def _page(request: Request, ctx: Context, v: Viewer, template: str, person: sqli
         "sealed_household": keys.sealed(ctx),
         "my_key": keys.key_for(ctx, my_partner["id"]) if my_partner else None,
         "request": request, "viewer": v, "person": person, "people": v.people, "settings": settings,
+        "app_names": apps.names(ctx),
         "when": when, "ago": ago, "json": json, "review_count": review_count,
         "role": v.role_for(person["id"]) if person else ("admin" if v.is_admin else "none"),
         "nav": template.split(".")[0], **extra,
@@ -515,8 +517,6 @@ def _parse_setting(key: str, form) -> object:
         if value not in ("realtime", "checked"):
             raise ApiError("unknown watch level")
         return value
-    if key in ("risky_apps", "blocked_apps", "exempt_apps", "realtime_apps", "checked_apps"):
-        return [line.strip() for line in str(form.get(key, "")).splitlines() if line.strip()]
     if key in ("strict_mode", "cover_on_device", "ask_server", "locks_on", "follow_scroll", "block_whole_screen",
                "self_peek", "auto_update", "push_images", "push_protection"):
         return form.get(key) == "on"
@@ -555,6 +555,7 @@ async def settings_page(request: Request, ctx: Context = Depends(get_ctx)) -> Re
                  people_rows=people, partners=partners, logins=logins,
                  admins=ctx.people.admins(), saved=request.query_params.get("saved"),
                  settings=effective(household, for_person["id"]) if for_person else household,
+                 pickable=apps.names(ctx, for_person["id"] if for_person else None),
                  for_person=for_person, override_keys=sorted(overrides), overridden=set(household.person_overrides),
                  presets=PRESETS, preset_labels=PRESET_LABELS,
                  error=request.query_params.get("error"), timezones=sorted(available_timezones()),
@@ -605,6 +606,10 @@ def _alert_loosening(ctx: Context, v: Viewer, changes: dict, person_id: str | No
     for k in keys:
         if k == "smtp":
             lines.append("  the mail server settings changed")
+        elif k in apps.LISTS:
+            known = apps.names(ctx)
+            lines.append(f"  {locks.LABELS[k]}: {apps.named_list(known, getattr(current, k))} to "
+                         f"{apps.named_list(known, changes[k])}")
         elif k != "person_overrides":
             lines.append(f"  {locks.LABELS.get(k, k)}: {json.dumps(_plain(getattr(current, k)))} to "
                          f"{json.dumps(_plain(changes[k]))}")
@@ -632,7 +637,8 @@ async def settings_save(area: str, request: Request, ctx: Context = Depends(get_
                 continue
             if key in PLAIN_FIELDS and key not in form:
                 continue   # not on the page that was sent: unchanged
-            new = _parse_setting(key, form)
+            new = (apps.chosen(getattr(current, key), [str(f) for f in form.getlist(key)]) if key in apps.LISTS
+                   else _parse_setting(key, form))
             typed = coerce(key, new)
             old = getattr(current, key)
             old_cmp = old.model_dump() if hasattr(old, "model_dump") else old

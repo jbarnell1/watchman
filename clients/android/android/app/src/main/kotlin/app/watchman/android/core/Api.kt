@@ -53,6 +53,9 @@ class Api(private val server: String, private val token: String?, private val cl
     fun heartbeat(body: Map<String, Any?>): HeartbeatResponse =
         gson.fromJson(call("POST", "/api/v1/heartbeat", gson.toJson(body)), HeartbeatResponse::class.java)
 
+    /** The apps on this phone, so settings can offer them by name (ADR-066). */
+    fun apps(apps: List<AppList.App>) { call("PUT", "/api/v1/apps", gson.toJson(mapOf("apps" to apps.map { mapOf("id" to it.id, "name" to it.name) }))) }
+
     fun policy(): Policy = gson.fromJson(call("GET", "/api/v1/policy"), Policy::class.java)
 
     /** Cheap: version and pause only, no database writes on the server. */

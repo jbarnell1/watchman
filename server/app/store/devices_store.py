@@ -99,8 +99,24 @@ class DevicesStore(Recorded):
 
     def revoke(self, device_id: str) -> None:
         self.conn.execute("UPDATE devices SET revoked_at = ? WHERE id = ?", (iso(self.clock.now()), device_id))
+        self.conn.execute("DELETE FROM device_apps WHERE device_id = ?", (device_id,))
         row = self.get(device_id)
         self.record("device_revoked", {}, row["person_id"] if row else None, device_id)
+
+    def put_apps(self, device_id: str, apps: dict[str, str]) -> None:
+        self.conn.execute(
+            "INSERT INTO device_apps(device_id, apps, updated_at) VALUES (?, ?, ?) "
+            "ON CONFLICT(device_id) DO UPDATE SET apps = excluded.apps, updated_at = excluded.updated_at",
+            (device_id, json.dumps(apps), iso(self.clock.now())),
+        )
+
+    def apps(self, person_id: str | None = None) -> list[dict[str, str]]:
+        rows = self.conn.execute(
+            "SELECT a.apps FROM device_apps a JOIN devices d ON d.id = a.device_id "
+            "WHERE d.revoked_at IS NULL AND (? IS NULL OR d.person_id = ?) ORDER BY a.updated_at DESC",
+            (person_id, person_id),
+        ).fetchall()
+        return [json.loads(r["apps"]) for r in rows]
 
     def record_heartbeat(self, device_id: str, body: dict) -> None:
         now = iso(self.clock.now())

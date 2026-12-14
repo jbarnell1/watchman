@@ -55,6 +55,16 @@ reads that address directly; a phone camera opens it in the browser, where `/pai
 code is the secret) offers one button to the app link `watchman://pair?server=<portal URL>&code=<code>`.
 Either way the app fills in the form and the person still taps Pair.
 
+### PUT /api/v1/apps
+The apps a person can open on this device, by name (ADR-066). Sent after pairing and when the list
+changes; it replaces the one before. Android only today.
+```json
+{"apps": [{"id": "com.google.android.apps.photos", "name": "Photos"}]}
+```
+At most 1000 entries. An entry whose `id` is not letters, digits, dots, dashes and underscores is
+dropped; a name is cut to 80 characters and loses characters that do not print. Response 204. A server
+older than this answers 404 or 405, and the device goes on without it.
+
 ### POST /api/v1/heartbeat
 Every 5 minutes, and immediately on any protection state change. Body:
 ```json

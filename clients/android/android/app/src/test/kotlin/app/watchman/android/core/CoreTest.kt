@@ -3,6 +3,7 @@ package app.watchman.android.core
 import com.google.gson.JsonParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.File
@@ -346,5 +347,15 @@ class CoreTest {
         val e = WatchmanEvent(type = "image_covered", occurredAt = Iso.now(), hasImage = true)
         assertTrue(gson.toJson(e).contains("\"has_image\":true"))
         assertTrue(gson.toJson(e).contains("\"occurred_at\""))
+    }
+
+    @Test fun appListIsSentOnceUntilItOrThePairingChanges() {
+        val found = listOf(AppList.App("b.two", "Two"), AppList.App("a.one", "One"), AppList.App("a.one", "One again"), AppList.App("own", "Watchman"))
+        val apps = AppList.tidy(found, "own")
+        assertEquals(listOf("a.one", "b.two"), apps.map { it.id })
+        val print = AppList.fingerprint("device", apps)
+        assertEquals(print, AppList.fingerprint("device", AppList.tidy(found.reversed().distinctBy { it.name }.filter { it.name != "One again" }, "own")))
+        assertNotEquals(print, AppList.fingerprint("other device", apps))
+        assertNotEquals(print, AppList.fingerprint("device", apps.drop(1)))
     }
 }

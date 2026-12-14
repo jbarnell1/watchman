@@ -8,6 +8,23 @@ Newest first. Each ADR states the choice, why, and what was rejected.
 
 ## Decisions
 
+### ADR-066 - Apps are chosen by name
+**2026-12-14.** Settings asked for identifiers such as `com.google.android.apps.photos`, one per line,
+which nobody knows by heart and where a typing error quietly does nothing. A phone now sends the
+apps on its home screen, name and identifier, when the list changes (`PUT /api/v1/apps`), and every app
+list in Settings offers them as boxes to tick. A typed field stays for Windows programs and for apps
+no phone here has. Policies and devices keep using identifiers; only the page changed.
+
+- The names are the ones on the phone's home screen, such as "Photos". The names in the Play Store can
+  be longer, and fetching them would tell Google what is installed here.
+- What is installed is private. The list stays on the household's server, only the admin's settings
+  page shows it whole, and it is deleted when the device is removed. Pages and emails that already
+  named an app by its identifier now show the name as well.
+- An app chooses its own name, so one could call itself "Photos" to be let off. Emails to partners
+  therefore always carry the identifier beside the name, and the settings page shows the identifiers
+  when two apps share a name.
+- Windows programs are not reported yet.
+
 ### ADR-065 - Web pictures on Android are judged one by one
 **2026-12-14.** Chromium reports a picture on a web page as the class `android.widget.Image`, with
 its alt text as the text. The rule for what counts as a picture (ADR-002, ADR-030) knew `ImageView`,

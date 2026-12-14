@@ -14,7 +14,7 @@ from zoneinfo import ZoneInfo
 
 from app.clients.mailer import Attachment, Mail
 from app.clock import iso, parse_iso
-from app.services import alerts, downloads, liveness
+from app.services import alerts, apps, downloads, liveness, locks
 from app.services.alerts import recipients
 from app.services.context import Context
 
@@ -104,6 +104,7 @@ def _when(ts: str, tz: ZoneInfo) -> str:
 def render(ctx: Context, person_name: str, summary: dict, start: datetime, end: datetime,
            tz: ZoneInfo) -> tuple[str, str, list[Attachment]]:
     c = summary["counts"]
+    known = apps.names(ctx)
     head = headline(summary)
     period = f"{start.astimezone(tz).strftime('%d %b')} to {end.astimezone(tz).strftime('%d %b %Y')}"
     lines = [head, "", f"{person_name}, {period}", "",
@@ -130,7 +131,7 @@ def render(ctx: Context, person_name: str, summary: dict, start: datetime, end: 
         lines.append("Items:")
         html.append("<h3 style='font-weight:500'>Items</h3>")
         for r in summary["items"]:
-            where = r["app"] or "device"
+            where = apps.named(known, r["app"]) if r["app"] else "device"
             if r["url"]:
                 where += f" {r['url']}"
             sev = "explicit" if r["severity"] == "explicit" else "review"
@@ -188,7 +189,7 @@ def render(ctx: Context, person_name: str, summary: dict, start: datetime, end: 
                     "<p style='color:#5f6b70'>These apps hide their screen from every other app. Banking and "
                     "video apps do this. Ask about any you do not recognise.</p>")
         for app, minutes in summary["hidden"]:
-            s = f"{app}: {minutes} min"
+            s = f"{apps.named(known, app)}: {minutes} min"
             lines.append("  " + s)
             html.append(f"<p>{escape(s)}</p>")
         lines.append("")
@@ -208,6 +209,9 @@ def render(ctx: Context, person_name: str, summary: dict, start: datetime, end: 
             if ch["key"] == "smtp":
                 # Mail settings hold a password. Say that they changed, never what they are.
                 s = f"{_when(ch['at'], tz)} {ch['login']} changed the mail settings"
+            elif ch["key"] in apps.LISTS:
+                s = (f"{_when(ch['at'], tz)} {ch['login']} set {locks.LABELS[ch['key']]} to "
+                     f"{apps.named_list(known, json.loads(ch['new_value']))}")
             else:
                 s = f"{_when(ch['at'], tz)} {ch['login']} set {ch['key']} to {ch['new_value']}"
             lines.append("  " + s)

@@ -384,3 +384,53 @@ def test_own_peeks_are_off_by_default_and_never_reported_when_on(ctx, client, ho
 def test_a_cooldown_stored_in_hours_becomes_seconds():
     from app.settings import Settings
     assert Settings.model_validate({"peek_cooldown_hours": 24}).peek_cooldown_seconds == 86400
+
+
+PHONE_APPS = {"apps": [{"id": "com.google.android.apps.photos", "name": "Photos"},
+                       {"id": "com.example.chat", "name": "Chat \u202eevil"}, {"id": "com.example.other", "name": "Chat"},
+                       {"id": "<script>", "name": "bad id"}, "junk", {"id": "com.example.noname"}]}
+
+
+def test_phone_reports_its_apps_and_settings_offers_them_by_name(ctx, client, household, device):
+    _, headers = device
+    assert client.put("/api/v1/apps", json=PHONE_APPS).status_code == 401
+    assert client.put("/api/v1/apps", json={"apps": "x"}, headers=headers).status_code == 400
+    assert client.put("/api/v1/apps", json=PHONE_APPS, headers=headers).status_code == 204
+    page = client.get("/settings?area=protection", headers=as_login(ADMIN)).text
+    assert "bad id" not in page and "\u202e" not in page
+    box = 'name="exempt_apps" value="com.google.android.apps.photos"'
+    assert box in page and "<span>Photos</span>" in page
+    assert "<span>com.example.noname" in page
+    # Ticked boxes and typed identifiers together are the list.
+    form = dict(PROTECTION_FORM, exempt_apps=["com.google.android.apps.photos", "com.example.typed\n\n"])
+    r = client.post("/settings/protection", data=form, headers=as_login(ADMIN), follow_redirects=False)
+    assert "saved=1" in r.headers["location"]
+    assert client.get("/api/v1/policy", headers=headers).json()["exempt_apps"] == [
+        "com.example.typed", "com.google.android.apps.photos"]
+    page = client.get("/settings?area=protection", headers=as_login(ADMIN)).text
+    assert box + " checked" in page
+    # The typed field keeps only what no phone reported.
+    field = page.split('<textarea id="exempt_apps"')[1].split("</textarea>")[0]
+    assert "com.example.typed" in field and "photos" not in field
+    # Partners read the name and what the app really is, since an app names itself.
+    assert "Photos (com.google.android.apps.photos)" in ctx.mailer.sent[-1].text
+
+
+def test_saving_the_app_lists_unchanged_changes_nothing(ctx, client, household, device):
+    from app.services import apps
+    _, headers = device
+    client.put("/api/v1/apps", json={"apps": [{"id": "b.b", "name": "B"}, {"id": "c.c", "name": "C"}]}, headers=headers)
+    assert apps.chosen(["c.c", "a.a", "b.b"], ["b.b", "c.c", "a.a\r\n"]) == ["c.c", "a.a", "b.b"]
+    assert apps.chosen(["a.a"], ["b.b", ""]) == ["b.b"]
+    assert apps.chosen(["a.a"], []) == []
+
+
+def test_removing_a_device_forgets_its_apps(ctx, client, household, device):
+    from app.services import apps
+    device_id, headers = device
+    client.put("/api/v1/apps", json=PHONE_APPS, headers=headers)
+    assert apps.names(ctx)["com.google.android.apps.photos"] == "Photos"
+    with ctx.conn:
+        ctx.devices.revoke(ctx.devices.by_token(headers["Authorization"][7:])["id"])
+    assert apps.names(ctx) == {}
+    assert ctx.conn.execute("SELECT COUNT(*) AS n FROM device_apps").fetchone()["n"] == 0
